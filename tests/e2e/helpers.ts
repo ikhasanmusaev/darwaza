@@ -19,6 +19,17 @@ import type { Page } from "@playwright/test";
  * `session:*` события, и тесты не могли проверить ничего, что зависит от
  * статуса сессии. Отправка события из теста — `emitTauriEvent`.
  */
+/**
+ * Ответы ядра, которые нужны любому экрану и одинаковы почти во всех тестах:
+ * доверия агенту нет, папок для него не названо, сборку агент не заменял. Тест, которому важно другое,
+ * задаёт свой обработчик — он сильнее.
+ */
+const DEFAULT_HANDLERS: Record<string, (args?: unknown) => unknown> = {
+  agent_trust_list: () => [],
+  agent_trust_dirs_get: () => [],
+  agent_replaced_get: () => null,
+};
+
 export async function mockTauriInvoke(
   page: Page,
   handlers: Record<string, (args?: unknown) => unknown>,
@@ -27,7 +38,7 @@ export async function mockTauriInvoke(
   await page.exposeFunction(
     "__mockInvoke",
     async (cmd: string, args?: unknown) => {
-      const handler = handlers[cmd];
+      const handler = handlers[cmd] ?? DEFAULT_HANDLERS[cmd];
       if (!handler) {
         throw new Error(`[mockTauriInvoke] No handler registered for: ${cmd}`);
       }

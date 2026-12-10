@@ -5,13 +5,17 @@ mod commands;
 mod connection_log;
 mod crash;
 mod crypto;
+mod download_mark;
+mod drag_out;
 pub mod db;
 pub mod errors;
+mod file_edit;
 mod forwarding;
 pub mod keyring_store;
 mod known_hosts;
 mod master;
 mod paths;
+mod preview;
 #[cfg(windows)]
 pub mod winsec;
 mod pty;
@@ -39,10 +43,34 @@ pub struct AppState {
     pub forwards: forwarding::ForwardManager,
     pub master: master::MasterKeyring,
     pub transfers: transfers::TransferManager,
+    /// Файлы сервера, открытые в своём редакторе (#132).
+    pub edits: file_edit::EditManager,
+    /// Файлы сервера, подготовленные к перетаскиванию наружу (#124).
+    pub drags: drag_out::DragManager,
+    /// Имена владельцев файлов на серверах — для списка файлов.
+    pub owner_names: sftp::owners::RemoteNames,
     /// Планы агента, ожидающие решения человека (#205).
     pub plans: agent::PlanQueue,
+    /// «Доверие на время»: серверы, где агент идёт без окна подтверждения.
+    /// Только в памяти (#307).
+    pub trust: agent::trust::TrustState,
     /// Вход в аккаунт синхронизации (#190-195).
     pub sync: sync::session::SyncSession,
+}
+
+/// Показать и сфокусировать окно уже запущенного приложения.
+///
+/// Окно могло быть свёрнуто, скрыто в трей или просто закрыто другими:
+/// повторный запуск из лаунчера должен вернуть человека к нему, а не молча
+/// ничего не сделать.
+fn raise_main_window(app: &tauri::AppHandle) {
+    let window = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().into_values().next());
+    let Some(window) = window else { return };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 /// Поднять канал для агента (#202).
@@ -183,11 +211,27 @@ pub fn run() {
     // лежать рядом никем не замеченной.
     paths::migrate_from_legacy_name();
 
+    // Временные копии файлов сервера от прошлого запуска больше не нужны.
+    file_edit::clean_leftovers();
+    drag_out::clean_leftovers();
+    // Недокачанные файлы, которых не повторяли неделю (ревью 2026-12-04, D3).
+    if let Ok(dir) = transfers::resume::parts_dir() {
+        transfers::resume::clean_stale(&dir, std::time::SystemTime::now());
+    }
+
     // До создания окна: GTK/WebKit подхватывают переменную при инициализации.
     #[cfg(target_os = "linux")]
     ensure_software_gl_fallback();
 
     let builder = tauri::Builder::default()
+        // Один экземпляр. Регистрируется ПЕРВЫМ: плагин должен перехватить
+        // повторный запуск до того, как остальное успеет поднять окно, базу и
+        // сокет агента, — иначе второй процесс успел бы занять их раньше, чем
+        // поймёт, что он второй. Второй экземпляр сразу завершается, а первому
+        // приходит вызов ниже: поднять и сфокусировать окно.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            raise_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         // Проверка обновлений (#164). Плагин ничего не делает сам: он даёт
         // команду, которую зовёт интерфейс по кнопке. Автоматическая проверка
@@ -228,7 +272,11 @@ pub fn run() {
                             forwards: forwarding::ForwardManager::new(),
                             master: master::MasterKeyring::new(),
                             transfers: transfers::TransferManager::new(),
+                            edits: file_edit::EditManager::new(),
+                            drags: drag_out::DragManager::new(),
+                            owner_names: Default::default(),
                             plans: agent::PlanQueue::new(),
+                            trust: agent::trust::TrustState::new(),
                             sync: sync::session::SyncSession::new(),
                         });
 
@@ -237,6 +285,19 @@ pub fn run() {
                         {
                             let state = handle.state::<AppState>();
                             secrets::sweep_legacy_keyring(&state.db).await;
+                        }
+
+                        // Вход в синхронизацию после перезапуска (#270): без
+                        // мастер-пароля всё лежит в keyring и читается сразу; с
+                        // ним вызов ничего не найдёт, а восстановит
+                        // разблокировка. Отдельной задачей: keyring может
+                        // спрашивать пароль, и окно не должно его ждать.
+                        {
+                            let handle = handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let state = handle.state::<AppState>();
+                                commands::sync::restore_login(&handle, &state).await;
+                            });
                         }
 
                         start_agent_channel(&handle).await;
@@ -321,6 +382,13 @@ pub fn run() {
             commands::agent_plan_approve,
             commands::agent_plan_reject,
             commands::agent_plans_reject_all,
+            commands::agent_trust_list,
+            commands::agent_trust_grant,
+            commands::agent_trust_revoke,
+            commands::agent_trust_dirs_get,
+            commands::agent_trust_dirs_set,
+            commands::agent_replaced_get,
+            commands::agent_replaced_ack,
             commands::snippets_list,
             commands::snippets_get,
             commands::snippets_create,
@@ -331,11 +399,25 @@ pub fn run() {
             commands::sftp_parent,
             commands::sftp_mkdir,
             commands::sftp_remove,
+            commands::sftp_tree_stat,
+            commands::sftp_remove_tree,
             commands::sftp_rename,
+            commands::sftp_preview,
+            commands::local_preview,
+            commands::sftp_stat,
+            commands::sftp_chmod,
             commands::sftp_download,
             commands::sftp_upload,
             commands::sftp_put_clipboard_image,
             commands::sftp_close,
+            commands::sftp_root_open,
+            commands::drag_prepare,
+            commands::drag_discard,
+            commands::drag_start,
+            commands::sftp_edit_open,
+            commands::sftp_edit_resolve,
+            commands::sftp_edit_stop,
+            commands::sftp_edit_list,
             commands::local_home,
             commands::local_parent,
             commands::local_list,
@@ -344,7 +426,11 @@ pub fn run() {
             commands::clipboard::clipboard_read_image,
             commands::local_mkdir,
             commands::local_rename,
+            commands::local_stat,
+            commands::local_chmod,
             commands::local_remove,
+            commands::local_tree_stat,
+            commands::local_remove_tree,
             commands::port_forwards_list,
             commands::port_forwards_create,
             commands::port_forwards_update,

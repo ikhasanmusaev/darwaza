@@ -26,6 +26,18 @@ const formHostId = ref<number | null>(null);
 const formKind = ref<PortForwardKind>("local");
 const formLabel = ref("");
 const formLocalHost = ref("127.0.0.1");
+
+/**
+ * Адрес, который слушает только этот компьютер: порт для сети не открывается,
+ * предупреждать не о чем. Пустое поле сохраняется как 127.0.0.1. Всё остальное,
+ * включая непонятное, считаем сетевым — ошибиться лучше в сторону предупреждения.
+ */
+function isLoopback(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  if (h === "" || h === "localhost" || h === "::1" || h === "[::1]") return true;
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return m !== null && m.slice(1).every((part) => Number(part) <= 255);
+}
 const formLocalPort = ref<number>(8080);
 const formRemoteHost = ref("");
 const formRemotePort = ref<number | null>(null);
@@ -305,7 +317,7 @@ function routeLabel(f: PortForward): string {
             <div>
               <label class="block text-xs text-on-surface-muted mb-1">{{ t("forwards.localHost") }}</label>
               <input v-model="formLocalHost" type="text" data-testid="forward-local-host" class="w-full bg-surface border border-edge rounded-r8 px-3 py-2 text-sm focus:outline-none focus:border-accent" />
-              <p v-if="formLocalHost.trim() !== '127.0.0.1'" class="mt-1 text-xs text-warning-text" data-testid="forward-network-warning">{{ t("forwards.networkWarning") }}</p>
+              <p v-if="!isLoopback(formLocalHost)" class="mt-1 text-xs text-warning-text" data-testid="forward-network-warning">{{ t("forwards.networkWarning") }}</p>
             </div>
             <div>
               <label class="block text-xs text-on-surface-muted mb-1">{{ t("forwards.localPort") }}</label>

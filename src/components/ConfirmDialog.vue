@@ -16,6 +16,8 @@ const props = defineProps<{
   confirmLabel: string;
   cancelLabel: string;
   variant?: "danger" | "default";
+  /** Подтвердить пока нельзя: например, ещё не посчитано, что удалится. */
+  confirmDisabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -47,6 +49,7 @@ watch(
  * Esc и клик по оверлею по-прежнему обрабатывает Root через `update:open`.
  */
 function onConfirm() {
+  if (props.confirmDisabled) return;
   emit("confirm");
   emit("update:open", false);
 }
@@ -72,6 +75,11 @@ function onCancel() {
           {{ description }}
         </AlertDialogDescription>
 
+        <!-- Подробности, которым мало одной фразы (перечень последствий). -->
+        <div v-if="$slots.default" class="-mt-3 mb-5 text-body text-on-surface-muted">
+          <slot />
+        </div>
+
         <div class="flex flex-wrap justify-end gap-2">
           <button
             ref="cancelButton"
@@ -84,7 +92,8 @@ function onCancel() {
 
           <button
             type="button"
-            class="px-3 py-1.5 text-sm rounded-r8 border bg-transparent"
+            class="px-3 py-1.5 text-sm rounded-r8 border bg-transparent disabled:opacity-40 disabled:pointer-events-none"
+            :disabled="confirmDisabled"
             :class="
               variant === 'danger'
                 ? 'border-danger/40 text-danger-text hover:bg-danger-soft'

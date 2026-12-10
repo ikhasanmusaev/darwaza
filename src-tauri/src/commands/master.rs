@@ -60,6 +60,7 @@ pub async fn master_disable(
 
 #[tauri::command]
 pub async fn master_unlock(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     password: String,
     code: Option<String>,
@@ -68,7 +69,11 @@ pub async fn master_unlock(
         .master
         .unlock(&state.db, &password, code.as_deref())
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+    // Вход в синхронизацию лежит в хранилище, и прочитать его можно только
+    // теперь (#270).
+    crate::commands::sync::restore_login(&app, &state).await;
+    Ok(())
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -143,8 +148,13 @@ pub async fn master_totp_disable(state: State<'_, AppState>, code: String) -> Re
 }
 
 #[tauri::command]
-pub async fn master_lock(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn master_lock(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.master.lock().await;
+    // Заперли хранилище — «доверие на время» кончается вместе с ним (#307).
+    super::agent::revoke_all_trust(&app, &state);
     Ok(())
 }
 
@@ -183,6 +193,7 @@ pub async fn master_recovery_issue(state: State<'_, AppState>) -> Result<String,
 /// раз.
 #[tauri::command]
 pub async fn master_recover(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     recovery_key: String,
     new_password: String,
@@ -193,6 +204,7 @@ pub async fn master_recover(
         .await
         .map_err(map_err)?;
     info!(target: "master", "доступ восстановлен ключом, пароль и ключ заменены");
+    crate::commands::sync::restore_login(&app, &state).await;
     Ok(replacement)
 }
 

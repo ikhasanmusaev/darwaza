@@ -62,7 +62,10 @@ function handlers(calls: string[]) {
     sftp_mkdir: (a: any) => calls.push(`rmkdir:${a.path}`),
     local_home: () => "/home/tester",
     local_parent: () => "/home",
-    local_list: () => LOCAL,
+    local_list: (a: any) => {
+      calls.push(`llist:${a.path}`);
+      return LOCAL;
+    },
     local_mkdir: (a: any) => {
       calls.push(`lmkdir:${a.dir}|${a.name}`);
       return `${a.dir}/${a.name}`;
@@ -73,6 +76,15 @@ function handlers(calls: string[]) {
     },
     local_remove: (a: any) => {
       calls.push(`lremove:${a.path}:${a.isDir}`);
+    },
+    // По умолчанию папки пустые — удаление как раньше, без подсчёта в диалоге.
+    local_tree_stat: (a: any) => {
+      calls.push(`lstat:${a.path}`);
+      return { files: 0, dirs: 0, bytes: 0 };
+    },
+    local_remove_tree: (a: any) => {
+      calls.push(`lremovetree:${a.path}`);
+      return { status: "DONE", removed: 1 };
     },
     transfer_tree: (a: any) => {
       const side = (e: any) => (e.kind === "local" ? "local" : e.sessionId);
@@ -128,10 +140,136 @@ test.describe("экран SFTP", () => {
     await expect(page.getByTestId("sidebar-sftp")).toBeVisible();
 
     await openScreen(page);
-    await expect(page.getByTestId("files-path-left")).toHaveText("/home/tester");
+    await expect(page.getByTestId("files-path-left")).toHaveAttribute("data-path", "/home/tester");
     await expect(page.getByTestId("files-entry-left")).toHaveCount(2);
     await expect(page.getByTestId("files-entry-right")).toHaveCount(0);
     await expect(page.getByTestId("sidebar-sftp")).toHaveClass(/font-semibold/);
+  });
+
+  test("строка .. открывает родительскую папку с клавиатуры и мыши, а в корне скрыта", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, handlers(calls));
+    await page.goto("/hosts");
+    await openScreen(page);
+
+    const localParent = page.getByTestId("files-parent-left");
+    await expect(localParent).toBeVisible();
+    await localParent.focus();
+    await localParent.press("Enter");
+    await expect(page.getByTestId("files-path-left")).toHaveAttribute("data-path", "/home");
+
+    await page.getByTestId("files-source-right").selectOption("host:1");
+    await emitTauriEvent(page, "session:status", {
+      event: "status", sessionId: "files-session-1", status: "CONNECTED",
+    });
+    const remoteParent = page.getByTestId("files-parent-right");
+    await expect(remoteParent).toBeVisible();
+    await remoteParent.dblclick();
+    await expect(page.getByTestId("files-path-right")).toHaveAttribute("data-path", "/");
+    await expect(remoteParent).toHaveCount(0);
+  });
+
+  test("хлебные крошки переходят к родителю, а поле пути подтверждается Enter и отменяется Esc", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, handlers(calls));
+    await page.goto("/hosts");
+    await openScreen(page);
+
+    await page.getByTestId("files-path-left-crumb-1").click();
+    await expect(page.getByTestId("files-path-left")).toHaveAttribute("data-path", "/home");
+
+    const current = page.getByTestId("files-path-left");
+    await current.click();
+    const input = page.getByTestId("files-path-left-input");
+    await input.fill("/tmp/cancel-me");
+    await input.press("Escape");
+    await expect(input).toHaveCount(0);
+    expect(calls).not.toContain("llist:/tmp/cancel-me");
+
+    await current.click();
+    await input.fill("/home/tester");
+    await input.press("Enter");
+    await expect.poll(() => calls).toContain("llist:/home/tester");
+    await expect(page.getByTestId("files-path-left")).toHaveAttribute("data-path", "/home/tester");
+  });
+
+  test("клавиатура двигает и расширяет выделение, открывает, переименовывает, удаляет и обновляет", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, handlers(calls));
+    await page.goto("/hosts");
+    await openScreen(page);
+
+    const rows = page.getByTestId("files-entry-left");
+    const downloads = rows.filter({ hasText: "Downloads" });
+    const notes = rows.filter({ hasText: "notes.txt" });
+    await downloads.click();
+    await downloads.press("ArrowDown");
+    await expect(notes).toHaveAttribute("aria-selected", "true");
+    await notes.press("Shift+ArrowUp");
+    await expect(downloads).toHaveAttribute("aria-selected", "true");
+    await expect(notes).toHaveAttribute("aria-selected", "true");
+    await downloads.press("ArrowDown");
+    await expect(downloads).toHaveAttribute("aria-selected", "false");
+
+    await notes.press("F2");
+    await page.getByTestId("files-prompt-left").fill("notes-keyboard.txt");
+    await page.getByTestId("files-prompt-left").press("Enter");
+    await expect.poll(() => calls).toContain("lrename:/home/tester/notes.txt->notes-keyboard.txt");
+
+    const list = page.getByTestId("files-list-left");
+    const beforeRefresh = calls.filter((call) => call.startsWith("llist:")).length;
+    await list.focus();
+    await list.press("F5");
+    await expect.poll(() => calls.filter((call) => call.startsWith("llist:")).length).toBe(beforeRefresh + 1);
+
+    await list.press("Backspace");
+    await expect(page.getByTestId("files-path-left")).toHaveAttribute("data-path", "/home");
+    await notes.click();
+    await notes.press("Delete");
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    expect(calls.some((call) => call.startsWith("lremove:"))).toBe(false);
+    await page.getByRole("button", { name: "Bekor qilish", exact: true }).click();
+
+    await downloads.click();
+    await downloads.press("Enter");
+    await expect.poll(() => calls).toContain("llist:/home/tester/Downloads");
+  });
+
+  test("заголовки сортируют по имени, размеру и дате, папки и .. остаются сверху", async ({ page }) => {
+    await mockTauriInvoke(page, {
+      ...handlers([]),
+      local_list: () => [
+        { name: "zeta", path: "/home/tester/zeta", kind: "dir", size: 0, modified: 50 },
+        { name: "beta", path: "/home/tester/beta", kind: "file", size: 10, modified: 200 },
+        { name: "alpha", path: "/home/tester/alpha", kind: "file", size: 100, modified: 100 },
+      ],
+    });
+    await page.goto("/hosts");
+    await openScreen(page);
+
+    const rows = page.getByTestId("files-entry-left");
+    const clean = async () =>
+      rows.evaluateAll((items) => items.map((item) => item.querySelector("[data-file-name]")?.textContent ?? ""));
+    expect(await clean()).toEqual(["zeta", "alpha", "beta"]);
+    // «..» — первая среди строк; кнопки заголовка таблицы, стоящего в том же списке, не в счёт.
+    await expect(
+      page.getByTestId("files-list-left").locator('[data-testid="files-parent-left"], [data-file-entry]').first(),
+    ).toHaveAttribute("data-testid", "files-parent-left");
+
+    await page.getByTestId("files-left-sort-size").click();
+    expect(await clean()).toEqual(["zeta", "beta", "alpha"]);
+    await page.getByTestId("files-left-sort-size").click();
+    expect(await clean()).toEqual(["zeta", "alpha", "beta"]);
+
+    await page.getByTestId("files-left-sort-modified").click();
+    expect(await clean()).toEqual(["zeta", "alpha", "beta"]);
+    await page.getByTestId("files-left-sort-modified").click();
+    expect(await clean()).toEqual(["zeta", "beta", "alpha"]);
+
+    await page.getByTestId("files-left-sort-name").click();
+    expect(await clean()).toEqual(["zeta", "alpha", "beta"]);
+    await page.getByTestId("files-left-sort-name").click();
+    expect(await clean()).toEqual(["zeta", "beta", "alpha"]);
   });
 
   test("сервер без вкладки подключается отдельным соединением и загружает файл", async ({ page }) => {
@@ -149,17 +287,17 @@ test.describe("экран SFTP", () => {
     await emitTauriEvent(page, "session:status", {
       event: "status", sessionId: "files-session-1", status: "CONNECTED",
     });
-    await expect(page.getByTestId("files-path-right")).toHaveText("/srv");
+    await expect(page.getByTestId("files-path-right")).toHaveAttribute("data-path", "/srv");
     await expect(page.getByTestId("files-entry-right")).toHaveCount(2);
 
     // Локальный файл → сервер.
     await page.getByTestId("files-entry-left").filter({ hasText: "notes.txt" }).click();
-    await page.getByTestId("files-copy-right").click();
+    await page.getByTestId("files-send-left").click();
     await expect.poll(() => calls.some((c) => c === "tree:local:/home/tester/notes.txt->files-session-1:/srv")).toBe(true);
 
     // Файл сервера → компьютер.
     await page.getByTestId("files-entry-right").filter({ hasText: "app.conf" }).click();
-    await page.getByTestId("files-copy-left").click();
+    await page.getByTestId("files-send-right").click();
     await expect.poll(() => calls.some((c) => c === "tree:files-session-1:/srv/app.conf->local:/home/tester")).toBe(true);
   });
 
@@ -193,8 +331,8 @@ test.describe("экран SFTP", () => {
 
     // Между двумя серверами копирование работает — потоком, без диска.
     await page.getByTestId("files-entry-left").filter({ hasText: "app.conf" }).click();
-    await expect(page.getByTestId("files-copy-right")).toBeEnabled();
-    await page.getByTestId("files-copy-right").click();
+    await expect(page.getByTestId("files-send-left")).toBeEnabled();
+    await page.getByTestId("files-send-left").click();
     // На втором сервере в /srv уже есть app.conf — оставляем оба.
     await page.getByTestId("conflict-rename").click();
     await expect.poll(() => calls).toContain("tree:files-session-1:/srv/app.conf->files-session-2:/srv");
@@ -263,13 +401,41 @@ test.describe("экран SFTP", () => {
     ]);
   });
 
-  test("непустую папку не удалить — панель объясняет почему, и список на месте", async ({ page }) => {
+  test("папка с содержимым: диалог называет число файлов, папок и размер, удаляется деревом", async ({ page }) => {
     const calls: string[] = [];
     await mockTauriInvoke(page, {
       ...handlers(calls),
-      local_remove: () => {
-        throw new Error("DIRECTORY_NOT_EMPTY");
-      },
+      local_tree_stat: () => ({ files: 12, dirs: 3, bytes: 2048 }),
+    });
+    await page.goto("/hosts");
+    await openScreen(page);
+
+    await page.getByTestId("files-entry-left").filter({ hasText: "Downloads" }).click();
+    await page.getByTestId("files-delete-left").click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText("12 ta fayl");
+    await expect(dialog).toContainText("3 ta papka");
+    await expect(dialog).toContainText("2.0 KB");
+    await expect(dialog).toContainText("butunlay");
+    // Без подтверждения ничего не удаляется.
+    expect(calls.some((c) => c.startsWith("lremove"))).toBe(false);
+
+    await page.getByRole("button", { name: "O'chirish", exact: true }).click();
+    await expect.poll(() => calls).toContain("lremovetree:/home/tester/Downloads");
+    expect(calls.some((c) => c.startsWith("lremove:"))).toBe(false);
+  });
+
+  test("удаление дерева остановилось на ошибке — панель называет путь и сколько уже удалено", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, {
+      ...handlers(calls),
+      local_tree_stat: () => ({ files: 2, dirs: 0, bytes: 10 }),
+      local_remove_tree: () => ({
+        status: "FAILED",
+        removed: 1,
+        failedPath: "/home/tester/Downloads/locked.bin",
+        error: "errors.unexpected",
+      }),
     });
     await page.goto("/hosts");
     await openScreen(page);
@@ -278,8 +444,9 @@ test.describe("экран SFTP", () => {
     await page.getByTestId("files-delete-left").click();
     await page.getByRole("button", { name: "O'chirish", exact: true }).click();
 
-    await expect(page.getByTestId("files-op-error-left")).toContainText("Faqat bo‘sh papkani");
-    await expect(page.getByTestId("files-entry-left")).toHaveCount(2);
+    const error = page.getByTestId("files-op-error-left");
+    await expect(error).toContainText("/home/tester/Downloads/locked.bin");
+    await expect(error).toContainText("1 ta");
   });
 
   test("папка передаётся целиком в обе стороны, оба компьютера — копирование недоступно", async ({ page }) => {
@@ -293,18 +460,18 @@ test.describe("экран SFTP", () => {
 
     // Папка с компьютера → сервер.
     await page.getByTestId("files-entry-left").filter({ hasText: "Downloads" }).click();
-    await page.getByTestId("files-copy-right").click();
+    await page.getByTestId("files-send-left").click();
     await expect.poll(() => calls).toContain("tree:local:/home/tester/Downloads/->files-session-1:/srv");
 
     // Папка с сервера → компьютер.
     await page.getByTestId("files-entry-right").filter({ hasText: "logs" }).click();
-    await page.getByTestId("files-copy-left").click();
+    await page.getByTestId("files-send-right").click();
     await expect.poll(() => calls).toContain("tree:files-session-1:/srv/logs/->local:/home/tester");
 
     // Обе панели — компьютер: копировать здесь нечем.
     await page.getByTestId("files-source-right").selectOption("local");
     await page.getByTestId("files-entry-left").filter({ hasText: "Downloads" }).click();
-    await expect(page.getByTestId("files-copy-right")).toBeDisabled();
+    await expect(page.getByTestId("files-send-left")).toBeDisabled();
   });
 
   test("прогресс папки идёт по общему размеру, ошибка называет файл, отмена доходит до backend", async ({ page }) => {

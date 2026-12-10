@@ -175,12 +175,17 @@ async function runImport() {
                       <AlertTriangle :size="11" />{{ t("knownHosts.importConflict") }}
                     </span>
                   </div>
-                  <code class="block text-[11px] font-mono text-on-surface-faint truncate">
+                  <!-- Отпечаток — целиком: по обрезанному ключи не сверить. -->
+                  <code
+                    data-testid="known-hosts-import-fingerprint"
+                    class="block text-[11px] font-mono text-on-surface-faint break-all leading-relaxed"
+                  >
                     {{ item.fingerprint }}
                   </code>
                   <code
                     v-if="item.conflicts && item.currentFingerprint"
-                    class="block text-[11px] font-mono text-danger-text/80 truncate"
+                    data-testid="known-hosts-import-current"
+                    class="block text-[11px] font-mono text-danger-text/80 break-all leading-relaxed"
                   >
                     {{ t("knownHosts.importCurrent") }}: {{ item.currentFingerprint }}
                   </code>

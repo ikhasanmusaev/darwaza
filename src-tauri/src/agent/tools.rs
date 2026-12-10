@@ -44,7 +44,7 @@ struct AgentHost {
 /// Ошибку записи глушим намеренно: журнал не должен ломать работу. Но пишем
 /// в общий лог — молча потерянная запись хуже отсутствующей, потому что
 /// создаёт ложное впечатление полноты.
-async fn log_action(
+pub(crate) async fn log_action(
     db: &sqlx::SqlitePool,
     host: Option<&str>,
     action: &str,
@@ -401,12 +401,32 @@ impl Tools {
         intent: &str,
         steps: Vec<String>,
     ) -> Result<(), AgentResponse> {
-        let plan = PendingPlan::new(
+        self.confirm_with(host_id, host_name, action, detail, intent, steps, Vec::new())
+            .await
+    }
+
+    /// То же, с перечнем мест на этом компьютере, которых касается операция:
+    /// без окна («доверие на время») они проходят только из разрешённых папок.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_with(
+        &self,
+        host_id: i64,
+        host_name: &str,
+        action: &str,
+        detail: &str,
+        intent: &str,
+        steps: Vec<String>,
+        local: Vec<super::LocalUse>,
+    ) -> Result<(), AgentResponse> {
+        let mut plan = PendingPlan::new(
             host_id,
             host_name,
             intent,
             steps.into_iter().map(PlanStep::run).collect(),
         );
+        // Удаление «доверие на время» не покрывает никогда (решение владельца).
+        plan.trustable = action != "delete";
+        plan.local = local;
         if let Err(e) = self.ask(plan).await {
             log_action(
                 &self.state().db,
@@ -479,6 +499,9 @@ impl Tools {
                     size: meta.size.unwrap_or(0),
                     modified: meta.mtime.map(i64::from),
                     permissions: meta.permissions,
+                    // Агенту — номера: читать ради имён файлы учёток незачем.
+                    owner: meta.uid.map(|u| u.to_string()),
+                    group: meta.gid.map(|g| g.to_string()),
                 }
             })
             .collect();
@@ -599,16 +622,63 @@ impl Tools {
         if local.exists() {
             steps.push(format!("заменить существующий файл {}", local.display()));
         }
+        if let Some(what) = transfer::sensitive_local(&local, home.as_deref(), &own_dirs()) {
+            steps.push(format!("ВНИМАНИЕ: запись затронет {what}"));
+        }
         let detail = format!("{remote} → {}", local.display());
+        let uses = vec![super::LocalUse {
+            path: local.clone(),
+            write: true,
+        }];
         if let Err(r) = self
-            .confirm(host_id, &host_name, "download", &detail, intent, steps)
+            .confirm_with(host_id, &host_name, "download", &detail, intent, steps, uses)
             .await
         {
             return r;
         }
 
+        // Замена файла в папке установки (новая сборка): след остаётся до
+        // замены, а не после. Новый хэш до записи не известен — он ниже.
+        let replacing_install = local.is_file() && transfer::is_install_file(&local, install_dir().as_deref());
+        let old_sha = if replacing_install {
+            let sha = super::trust::sha256_file(&local).await;
+            log_action(
+                &self.state().db,
+                Some(&host_name),
+                "binary_replace",
+                Some(&format!(
+                    "{} · sha256 прежнего {}",
+                    local.display(),
+                    sha.as_deref().unwrap_or("не прочитан")
+                )),
+                "started",
+                None,
+                Some("замена файла в папке установки Darwaza"),
+            )
+            .await;
+            sha
+        } else {
+            None
+        };
+
         match transfer::download(&sftp, remote, &local).await {
             Ok(bytes) => {
+                if replacing_install {
+                    self.record_binary_replaced(&host_name, &local, old_sha).await;
+                }
+                // Скачанное агентом за срок доверия можно потом заменить без
+                // вопроса, чужое — нет.
+                let state = self.state();
+                if let Some(fp) = super::trust::host_fingerprint(&state.db, host_id).await {
+                    if state.trust.is_active(
+                        host_id,
+                        std::time::Instant::now(),
+                        chrono::Utc::now().timestamp_millis(),
+                        &fp,
+                    ) {
+                        state.trust.note_download(host_id, &transfer::resolve(&local));
+                    }
+                }
                 log_action(
                     &self.state().db,
                     Some(&host_name),
@@ -636,6 +706,41 @@ impl Tools {
                 AgentResponse::failed(e)
             }
         }
+    }
+
+    /// След замены сборки: запись в журнал, отметка для новой сборки и событие окну.
+    async fn record_binary_replaced(&self, host: &str, path: &std::path::Path, old: Option<String>) {
+        let state = self.state();
+        let new = super::trust::sha256_file(path).await.unwrap_or_default();
+        let mark = super::trust::ReplacedMark {
+            at: chrono::Utc::now().timestamp_millis(),
+            host: host.to_string(),
+            path: path.display().to_string(),
+            sha256_old: old.clone(),
+            sha256_new: new.clone(),
+            signed: None,
+        };
+        log_action(
+            &state.db,
+            Some(host),
+            "binary_replace",
+            Some(&format!(
+                "{} · sha256 было {} · стало {new}",
+                path.display(),
+                old.as_deref().unwrap_or("не прочитан")
+            )),
+            "ok",
+            None,
+            Some("сборка заменена агентом"),
+        )
+        .await;
+        if let Err(e) = super::trust::save_replaced(&state.db, &mark).await {
+            tracing::warn!(target: "agent", "не удалось сохранить отметку о замене сборки: {e}");
+        }
+        if let Err(e) = self.app.emit(super::trust::REPLACED_EVENT, &mark) {
+            tracing::warn!(target: "agent", "не удалось сообщить окну о замене сборки: {e}");
+        }
+        crate::attention::binary_replaced(&self.app).await;
     }
 
     /// Загрузить файл с компьютера на сервер. Только после подтверждения.
@@ -698,9 +803,18 @@ impl Tools {
             Ok(None) => {}
             Err(e) => return AgentResponse::failed(e),
         }
+        // Источник читается с компьютера человека: что бы агент ни просил,
+        // ключи, профили браузера и данные самой Darwaza называются в плане.
+        if let Some(what) = transfer::sensitive_local_read(&local, home.as_deref(), &own_dirs()) {
+            steps.push(format!("ВНИМАНИЕ: чтение затронет {what}"));
+        }
         let detail = format!("{} → {remote}", local.display());
+        let uses = vec![super::LocalUse {
+            path: local.clone(),
+            write: false,
+        }];
         if let Err(r) = self
-            .confirm(host_id, &host_name, "upload", &detail, intent, steps)
+            .confirm_with(host_id, &host_name, "upload", &detail, intent, steps, uses)
             .await
         {
             return r;
@@ -1034,6 +1148,11 @@ impl Tools {
             Ok(v) => v,
             Err(r) => return r,
         };
+        if !is_unit_name(unit) {
+            return AgentResponse::failed(
+                "имя службы: только латинские буквы, цифры и @ . _ : -, не с дефиса",
+            );
+        }
         let action = match text_param(&params, "action", "действие (action)") {
             Ok(v) => v,
             Err(r) => return r,
@@ -1085,7 +1204,7 @@ impl Tools {
                 )
                 .await
             {
-                Ok(result) if result.exit_code.unwrap_or(0) != 0 => {
+                Ok(result) if result.exit_code != Some(0) => {
                     log_action(
                         &self.state().db,
                         Some(&host_name),
@@ -1166,7 +1285,7 @@ impl Tools {
             .unwrap_or_else(|_| "неизвестно".to_string());
         let healthy = service_is_healthy(action, &state);
 
-        if result.exit_code.unwrap_or(0) == 0 && healthy {
+        if result.exit_code == Some(0) && healthy {
             log_action(
                 &self.state().db,
                 Some(&host_name),
@@ -1539,7 +1658,7 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let plan = PendingPlan::new(
+        let mut plan = PendingPlan::new(
             host_id,
             host_name.clone(),
             format!("{intent}: туннель до {remote_host}:{remote_port} на {seconds} с"),
@@ -1549,6 +1668,9 @@ impl Tools {
             ))],
         );
 
+        // Туннель к другим машинам сети сервера без окна не открываем: это уже не
+        // «этот сервер», а всё, до чего он дотягивается.
+        plan.trustable = is_loopback_host(&remote_host);
         if let Err(e) = self.ask(plan).await {
             log_action(
                 &self.state().db,
@@ -2127,12 +2249,15 @@ impl Tools {
             .filter(|c| !c.is_empty());
 
         // Перевод строки в набранной команде означал бы выполнение — а обещано
-        // обратное. Отклоняем явно, а не вырезаем молча: агент должен знать,
-        // что его замысел не исполнен, иначе он решит, что команда пошла.
-        if command.is_some_and(|c| c.contains('\n') || c.contains('\r')) {
+        // обратное. И не только он: Ctrl-O (`\x0f`) в bash и zsh исполняет
+        // набранную строку, Tab запускает дополнение, Ctrl-C/Ctrl-D/Esc
+        // управляют самой оболочкой. Поэтому в набранном допускаются только
+        // печатные знаки. Отклоняем явно, а не вырезаем молча: агент должен
+        // знать, что его замысел не исполнен, иначе он решит, что команда пошла.
+        if command.is_some_and(has_control_chars) {
             return AgentResponse::failed(
-                "команда не должна содержать перевод строки: она набирается, но не \
-                 выполняется — Enter нажимает человек",
+                "команда не должна содержать перевод строки и управляющие символы: она \
+                 набирается, но не выполняется — Enter нажимает человек",
             );
         }
 
@@ -2258,7 +2383,7 @@ impl PlanReport {
             let code = entry["exitCode"].as_i64();
             reports.push(StepReport {
                 title: entry["step"].as_str().unwrap_or_default().to_string(),
-                outcome: if code.unwrap_or(0) == 0 { "done" } else { "failed" },
+                outcome: if code == Some(0) { "done" } else { "failed" },
                 exit_code: code,
             });
         }
@@ -2300,11 +2425,99 @@ impl PlanReport {
 }
 
 impl Tools {
+    /// Действует ли «доверие на время» этому серверу прямо сейчас. Возвращает
+    /// снимок записи сервера. Если запись изменилась (адрес, порт, пользователь,
+    /// доступ агента — в том числе через синхронизацию), доверие снимается и
+    /// окно узнаёт об этом.
+    async fn trust_now(&self, host_id: i64) -> Option<String> {
+        let state = self.state();
+        let now = std::time::Instant::now();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let had = state.trust.list(now, now_ms).iter().any(|t| t.host_id == host_id);
+        let fingerprint = super::trust::host_fingerprint(&state.db, host_id)
+            .await
+            .unwrap_or_default();
+        if state.trust.is_active(host_id, now, now_ms, &fingerprint) {
+            return Some(fingerprint);
+        }
+        if had {
+            crate::commands::agent::announce_trust(&self.app, &state);
+        }
+        None
+    }
+
+    /// Файлы на компьютере без окна — откуда и куда угодно, кроме чувствительных
+    /// мест. Существующий файл заменяется без вопроса, только если он назван в
+    /// списке «можно заменять» или агент сам скачал его за этот срок.
+    async fn local_gate_ok(&self, plan: &PendingPlan) -> bool {
+        if plan.local.is_empty() {
+            return true;
+        }
+        let state = self.state();
+        // Список «можно заменять без вопроса» (Настройки → Безопасность).
+        let replaceable = super::trust::allowed_dirs(&state.db).await;
+        let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let own = own_dirs();
+        let data = data_dirs();
+        let install = install_dir();
+        for item in &plan.local {
+            // Файл в папке установки, названный в списке точным путём (сама
+            // программа и darwaza-mcp), заменяется без окна: так ставится
+            // новая сборка. Остальное в папке установки и все папки данных —
+            // чувствительные, как всегда.
+            let own = transfer::own_for(&item.path, item.write, &replaceable, install.as_deref(), &data, &own);
+            // Чувствительное место спрашивает всегда: для записи — автозапуск,
+            // настройки, папка Darwaza; для чтения — ключи, пароли, профили.
+            let sensitive = |path: &std::path::Path| {
+                if item.write {
+                    transfer::sensitive_local(path, home.as_deref(), own)
+                } else {
+                    transfer::sensitive_local_read(path, home.as_deref(), own)
+                }
+            };
+            if sensitive(&item.path).is_some() {
+                return false;
+            }
+            // Папка на загрузку: каждый файл внутри проверяется отдельно.
+            if !item.write && item.path.is_dir() {
+                let mut seen = 0usize;
+                let mut stack = vec![item.path.clone()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+                    for entry in entries.flatten() {
+                        seen += 1;
+                        if seen > 20_000 || sensitive(&entry.path()).is_some() {
+                            return false;
+                        }
+                        if entry.path().is_dir() {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+            }
+            // Новое имя в каталоге из PATH — новая команда: спрашивает.
+            if item.write && !item.path.exists() && transfer::on_user_path(&item.path, home.as_deref()) {
+                return false;
+            }
+            // Новый файл — без вопроса куда угодно. Существующий заменяется
+            // без вопроса, только если назван в списке или скачан агентом за срок.
+            if item.write && item.path.exists() {
+                let real = transfer::resolve(&item.path);
+                let ours = state.trust.was_downloaded(plan.host_id, &real);
+                let listed = transfer::allowed_by(&item.path, &replaceable) != transfer::Allowed::No;
+                if !listed && !ours {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Спросить человека и дождаться ответа.
     ///
     /// Ожидание ограничено: агент, повисший навсегда из-за закрытого окна,
     /// выглядит как поломка приложения, хотя решение просто некому принять.
-    async fn ask(&self, mut plan: PendingPlan) -> Result<(), String> {
+    async fn ask(&self, mut plan: PendingPlan) -> Result<Option<String>, String> {
         let state = self.state();
 
         // Адрес — того хоста, на котором план выполнится: по `id`, а не по
@@ -2317,6 +2530,7 @@ impl Tools {
 
         let caller = CALLER.try_with(Clone::clone).unwrap_or_default();
         plan.client = caller.client;
+        plan.agent = caller.agent;
         plan.session = caller.session;
 
         // Срок — тот же, что у ожидания ниже, и считается один раз: окно
@@ -2324,6 +2538,50 @@ impl Tools {
         plan.expires_at =
             chrono::Utc::now().timestamp_millis() + super::PLAN_DECISION_TIMEOUT.as_millis() as i64;
 
+        // «Доверие на время» (#307): человек заранее разрешил этому серверу на
+        // срок. Только для того, что не удаление, не в списке «спрашивать
+        // всегда» и (для файлов на компьютере) лежит в разрешённых папках.
+        // Решение принимается по тексту шагов после очистки невидимого, то есть
+        // по тому, что увидел бы человек. Это защита от случайностей, а не от
+        // намеренно подложенного: команда внутри записанного файла тут не видна.
+        let shown = plan.clone().for_display();
+        let steps_ok = plan.trustable
+            && shown
+                .steps
+                .iter()
+                .all(|step| step.will_run() && safety::trust_exempt(&step.title).is_none());
+        if steps_ok {
+            if let Some(fingerprint) = self.trust_now(plan.host_id).await {
+                if self.local_gate_ok(&plan).await {
+                    let titles: Vec<&str> = shown.steps.iter().map(|s| s.title.as_str()).collect();
+                    // Шаги целиком (в них пути), замысел — коротко: журнал должен
+                    // назвать, что именно прошло без окна.
+                    let intent: String = shown.intent.chars().take(200).collect();
+                    let detail: String =
+                        format!("доверие на время · {} · {intent}", titles.join(" ; "))
+                            .chars()
+                            .take(4000)
+                            .collect();
+                    log_action(
+                        &state.db,
+                        Some(&plan.host),
+                        "trusted",
+                        Some(&detail),
+                        "ok",
+                        None,
+                        Some("доверие на время: окна подтверждения не было"),
+                    )
+                    .await;
+                    info!(target: "agent", "доверие на время: пропущено без окна на {}", plan.host);
+                    TRUST_USED
+                        .try_with(|used| used.store(true, std::sync::atomic::Ordering::SeqCst))
+                        .ok();
+                    return Ok(Some(fingerprint));
+                }
+            }
+        }
+
+        let plan = plan.for_display();
         let waiting = state.plans.enqueue(plan.clone()).await;
         let mut gone = super::GoneGuard::new(state.plans.clone(), plan.id.clone(), {
             let app = self.app.clone();
@@ -2331,7 +2589,10 @@ impl Tools {
             move |reason| emit_plan_gone(&app, &id, reason)
         });
 
-        crate::attention::needs_decision(&self.app).await;
+        // Сначала план — окну, и только потом подсветка и уведомление. Раньше
+        // было наоборот, а уведомление на Linux — блокирующий вызов D-Bus: если
+        // демон уведомлений отвечал долго или не отвечал, окно не получало плана
+        // до конца ожидания, и пять минут шли впустую.
         if let Err(e) = self.app.emit(PLAN_EVENT, &plan) {
             // Некому показать план — значит некому и подтвердить. Убираем
             // его из очереди сразу: иначе человек пять минут ждал бы окна,
@@ -2339,11 +2600,28 @@ impl Tools {
             state.plans.resolve(&plan.id, PlanVerdict::Rejected).await;
             return Err(format!("не удалось показать план: {e}"));
         }
+        // Отдельной задачей: ответа агенту уведомление не касается и ждать его
+        // здесь незачем, как бы долго оно ни шло.
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::attention::needs_decision(&app).await;
+        });
 
-        match tokio::time::timeout(super::PLAN_DECISION_TIMEOUT, waiting).await {
+        // Уход агента — первым (`biased`): подтверждение, пришедшее в тот же миг,
+        // уже ничего не запускает.
+        let decision = tokio::select! {
+            biased;
+            _ = super::caller_left() => {
+                state.plans.forget(&plan.id).await;
+                gone.finish(super::PlanGoneReason::Cancelled);
+                return Err("агент отключился, не дождавшись решения".to_string());
+            }
+            decision = tokio::time::timeout(super::PLAN_DECISION_TIMEOUT, waiting) => decision,
+        };
+        match decision {
             Ok(Ok(PlanVerdict::Approved)) => {
                 gone.disarm();
-                Ok(())
+                Ok(None)
             }
             Ok(Ok(PlanVerdict::Rejected)) => {
                 // Об отказе окну сообщает та команда, которой человек отказал.
@@ -2444,19 +2722,22 @@ impl Tools {
         let plan = PendingPlan::new(host_id, host_name.clone(), intent, classified.clone());
         let plan_id = plan.id.clone();
 
-        if let Err(e) = self.ask(plan).await {
-            log_action(
-                &self.state().db,
-                Some(&host_name),
-                "plan",
-                Some(intent),
-                "refused",
-                None,
-                Some(&e),
-            )
-            .await;
-            return AgentResponse::failed(e);
-        }
+        let trusted_fp = match self.ask(plan).await {
+            Ok(fp) => fp,
+            Err(e) => {
+                log_action(
+                    &self.state().db,
+                    Some(&host_name),
+                    "plan",
+                    Some(intent),
+                    "refused",
+                    None,
+                    Some(&e),
+                )
+                .await;
+                return AgentResponse::failed(e);
+            }
+        };
 
         let session_id = match self.session_for(host_id).await {
             Ok(id) => id,
@@ -2467,6 +2748,8 @@ impl Tools {
             tools: self,
             session_id,
             host_name: &host_name,
+            // Прошёл по доверию — перед каждым шагом спрашиваем, не снято ли оно.
+            trust: trusted_fp.map(|fp| (host_id, fp)),
         };
         let result = run_plan(&runner, &host_name, intent, &steps, &classified).await;
         // Окно узнаёт итог отдельным событием: подтверждение вернулось сразу,
@@ -2553,13 +2836,14 @@ impl Tools {
 
         // Пустой файл заплаткой не правят: искать в нём нечего, и «замена не
         // нашлась» объясняет происходящее хуже, чем прямой ответ.
-        if prepared.before.is_empty() {
+        let before = prepared.before.as_deref().unwrap_or_default();
+        if before.is_empty() {
             return AgentResponse::failed(format!(
                 "файла {path} нет или он пуст — заплатка ищет в существующем тексте; создать файл можно через files.write"
             ));
         }
 
-        let content = match apply_edits(&prepared.before, &edits) {
+        let content = match apply_edits(before, &edits) {
             Ok(content) => content,
             Err(e) => return AgentResponse::failed(e),
         };
@@ -2579,11 +2863,7 @@ impl Tools {
         let session_id = self.session_for(host_id).await?;
         let sftp = crate::commands::sftp::sftp_for(&self.state(), session_id).await?;
 
-        // Отсутствие файла — не ошибка: создание конфига с нуля тоже правка.
-        let before = match sftp.read(path.to_string()).await {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-            Err(_) => String::new(),
-        };
+        let before = read_before(&sftp, path).await?;
 
         Ok(PreparedWrite {
             host_id,
@@ -2615,7 +2895,7 @@ impl Tools {
         } = prepared;
         let session_id = *session_id;
 
-        let changes = diff::diff(before, content);
+        let changes = diff::diff(before.as_deref().unwrap_or_default(), content);
         if !diff::has_changes(&changes) {
             return AgentResponse::ok(serde_json::json!({
                 "changed": false,
@@ -2644,14 +2924,27 @@ impl Tools {
             return AgentResponse::failed(e);
         }
 
+        // Пока человек решал, файл мог измениться (деплой, другой админ).
+        // Подтверждали разницу с тем, что было, — поверх нового её не пишем.
+        match read_before(sftp, path).await {
+            Ok(now) if now == *before => {}
+            Ok(_) => {
+                return AgentResponse::failed(format!(
+                    "{path} изменился, пока решался план: прочитайте его снова и предложите правку заново"
+                ))
+            }
+            Err(e) => return AgentResponse::failed(e),
+        }
+
         // Копия ДО записи. Без неё откат невозможен ровно тогда, когда он
         // нужен: файл уже перезаписан, а прежнего содержимого ни у кого нет.
-        let backup = format!("{path}.darwaza-bak");
-        if !before.is_empty() {
-            if let Err(e) = sftp_put(sftp, &backup, before.as_bytes()).await {
-                return AgentResponse::failed(format!("не удалось сохранить копию: {e}"));
-            }
-        }
+        let backup = match before {
+            Some(text) => match transfer::write_backup(sftp, path, text.as_bytes()).await {
+                Ok(backup) => Some(backup),
+                Err(e) => return AgentResponse::failed(format!("не удалось сохранить копию: {e}")),
+            },
+            None => None,
+        };
 
         if let Err(e) = sftp_put(sftp, path, content.as_bytes()).await {
             return AgentResponse::failed(format!("запись не удалась: {e}"));
@@ -2664,19 +2957,18 @@ impl Tools {
             match self
                 .exec(
                     session_id,
-                    check,
+                    &check,
                     ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_READ),
                 )
                 .await
             {
-                Ok(result) if result.exit_code.unwrap_or(0) != 0 => {
+                Ok(result) if result.exit_code != Some(0) => {
                     // Откатываем сами: оставить сломанный конфиг и сообщить
                     // об этом агенту — значит переложить починку на того, у
                     // кого может не хватить прав или желания.
-                    let restored = if before.is_empty() {
-                        sftp.remove_file(path.to_string()).await.is_ok()
-                    } else {
-                        sftp_put(sftp, path, before.as_bytes()).await.is_ok()
+                    let restored = match before {
+                        None => sftp.remove_file(path.to_string()).await.is_ok(),
+                        Some(text) => sftp_put(sftp, path, text.as_bytes()).await.is_ok(),
                     };
                     log_action(
                         &self.state().db,
@@ -2721,10 +3013,66 @@ impl Tools {
 
         AgentResponse::ok(serde_json::json!({
             "changed": true,
-            "backup": if before.is_empty() { serde_json::Value::Null } else { backup.into() },
+            "backup": backup,
             "validation": validation,
         }))
     }
+}
+
+/// Адрес — сама машина сервера.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Каталоги самой Darwaza на этом компьютере.
+/// Папки данных Darwaza: база, ключи, состояние. Чувствительны всегда.
+pub fn data_dirs() -> Vec<std::path::PathBuf> {
+    [
+        crate::paths::data_dir(),
+        crate::paths::state_dir(),
+        crate::paths::local_state_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Папка установки: подмена `darwaza.exe` в ней — подмена самой программы.
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+}
+
+/// Всё, что называется «данными самой Darwaza»: папки данных и установки.
+pub fn own_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = data_dirs();
+    dirs.extend(install_dir());
+    // macOS: всё внутри `Darwaza.app` (ресурсы, подписи) — тоже «сама программа».
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(app) = exe
+            .ancestors()
+            .find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        {
+            dirs.push(app.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// Годится ли строка как имя службы (A5). Имя подставляется в команды оболочки,
+/// часть которых идёт без показа человеку: `nginx; …` или `--root=…` там не место.
+fn is_unit_name(unit: &str) -> bool {
+    !unit.is_empty()
+        && !unit.starts_with('-')
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._:-".contains(c))
 }
 
 /// Всё, что нужно записи файла: куда, чем и что там сейчас.
@@ -2733,7 +3081,37 @@ struct PreparedWrite {
     host_name: String,
     session_id: Uuid,
     sftp: std::sync::Arc<russh_sftp::client::SftpSession>,
-    before: String,
+    /// Прежнее содержимое; `None` — файла нет.
+    before: Option<String>,
+}
+
+/// Прежнее содержимое файла перед записью (A7).
+///
+/// `None` — только когда сервер сказал «нет такого файла»: создание конфига с
+/// нуля тоже правка. Любая другая ошибка — отказ. Раньше и она означала «файла
+/// нет»: копия не делалась, а откат **удалял** существующий файл.
+async fn read_before(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<Option<String>, String> {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+
+    match sftp.read(path.to_string()).await {
+        Ok(bytes) => as_text(path, bytes).map(Some),
+        Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(e) => Err(format!(
+            "{path}: прежнее содержимое не прочитать, а без него нет ни копии, ни отката: {e}"
+        )),
+    }
+}
+
+/// Только UTF-8. Замена непонятных байтов на `U+FFFD` испортила бы и копию, и
+/// откат — оба пишутся из этого текста.
+fn as_text(path: &str, bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| {
+        format!("{path}: не текст в UTF-8, правкой его испортить легко — передайте файл целиком через files.upload")
+    })
 }
 
 /// Одна замена: что найти и чем заменить.
@@ -2827,9 +3205,39 @@ fn short(text: &str) -> String {
 /// занимают, а всё большее агенту незачем передавать целиком.
 const FILE_READ_LIMIT: u64 = 512 * 1024;
 
+tokio::task_local! {
+    /// Запрос прошёл без окна из-за «доверия на время»: ответ агенту должен
+    /// об этом сказать, чтобы он знал, что человек этого не видел.
+    static TRUST_USED: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
 #[async_trait::async_trait]
 impl AgentHandler for Tools {
     async fn handle(&self, method: &str, params: serde_json::Value) -> AgentResponse {
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut response = TRUST_USED
+            .scope(used.clone(), self.dispatch(method, params))
+            .await;
+        if used.load(std::sync::atomic::Ordering::SeqCst) {
+            mark_trusted(&mut response);
+        }
+        response
+    }
+}
+
+/// Приписать ответу, что окна подтверждения не было.
+fn mark_trusted(response: &mut AgentResponse) {
+    if let Some(serde_json::Value::Object(map)) = response.result.as_mut() {
+        map.insert("approval".into(), "timed_trust".into());
+        map.insert(
+            "approvalNote".into(),
+            "прошло без окна подтверждения: человек включил «доверие на время» для этого сервера; запись есть в журнале".into(),
+        );
+    }
+}
+
+impl Tools {
+    async fn dispatch(&self, method: &str, params: serde_json::Value) -> AgentResponse {
         match method {
             "hosts.list" => self.hosts_list().await,
             "hosts.run" => self.run(params).await,
@@ -2868,16 +3276,35 @@ trait PlanRunner: Sync {
     async fn run(&self, step: &str) -> Result<crate::ssh::session::ExecResult, String>;
     /// Записать итог шага в журнал агента.
     async fn record(&self, step: &str, outcome: &str, exit_code: Option<i64>, note: Option<&str>);
+    /// Можно ли идти дальше. План, прошедший по доверию, перестаёт быть
+    /// разрешённым, как только человека нажал «Остановить» или срок вышел.
+    fn still_allowed(&self) -> bool {
+        true
+    }
 }
 
 struct LivePlan<'a> {
     tools: &'a Tools,
     session_id: Uuid,
     host_name: &'a str,
+    /// Сервер и снимок его записи, если план прошёл по «доверию на время».
+    trust: Option<(i64, String)>,
 }
 
 #[async_trait::async_trait]
 impl PlanRunner for LivePlan<'_> {
+    fn still_allowed(&self) -> bool {
+        match &self.trust {
+            None => true,
+            Some((host_id, fingerprint)) => self.tools.state().trust.is_active(
+                *host_id,
+                std::time::Instant::now(),
+                chrono::Utc::now().timestamp_millis(),
+                fingerprint,
+            ),
+        }
+    }
+
     async fn run(&self, step: &str) -> Result<crate::ssh::session::ExecResult, String> {
         self.tools
             .exec(
@@ -2930,6 +3357,15 @@ async fn run_plan<R: PlanRunner>(
                 "notRun": steps[index..],
             });
         }
+        if !runner.still_allowed() {
+            return serde_json::json!({
+                "status": "stopped",
+                "stoppedAt": step,
+                "reason": "доверие снято: план шёл без окна подтверждения, а срок вышел или человек нажал «Остановить»",
+                "completed": done,
+                "notRun": steps[index..],
+            });
+        }
         // Запрет проверяется ещё раз непосредственно перед шагом, а не только
         // при составлении плана: подтверждённый план — это список строк, и
         // «наверняка уже проверено» здесь не аргумент.
@@ -2963,7 +3399,9 @@ async fn run_plan<R: PlanRunner>(
             }
         };
 
-        let failed = result.exit_code.unwrap_or(0) != 0;
+        // Нет кода — команду убил сигнал или оборвалась связь. Это неудача:
+        // дальше по плану могли бы пойти шаги, рассчитывающие на её итог (A7).
+        let failed = result.exit_code != Some(0);
         runner
             .record(
                 step,
@@ -2985,7 +3423,11 @@ async fn run_plan<R: PlanRunner>(
             return serde_json::json!({
                 "status": "stopped",
                 "stoppedAt": step,
-                "reason": "шаг завершился с ненулевым кодом",
+                "reason": if result.exit_code.is_some() {
+                    "шаг завершился с ненулевым кодом"
+                } else {
+                    "шаг прерван: кода завершения нет"
+                },
                 "completed": done,
                 "notRun": steps[index + 1..],
             });
@@ -2994,6 +3436,12 @@ async fn run_plan<R: PlanRunner>(
 
     info!(target: "agent", "план выполнен на {host_name}: {intent}");
     serde_json::json!({ "status": "completed", "completed": done })
+}
+
+/// Есть ли в строке управляющие символы (в том числе перевод строки, Tab,
+/// Esc, Ctrl-O и DEL). Такие байты, попав в терминал, управляют оболочкой.
+fn has_control_chars(text: &str) -> bool {
+    text.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -3135,7 +3583,7 @@ mod plan_runner_tests {
     /// Подставной исполнитель: запоминает, что до него дошло.
     struct Recorder {
         ran: Mutex<Vec<String>>,
-        exit_code: u32,
+        exit_code: Option<u32>,
     }
 
     #[async_trait::async_trait]
@@ -3145,7 +3593,7 @@ mod plan_runner_tests {
             Ok(crate::ssh::session::ExecResult {
                 stdout: String::new(),
                 stderr: String::new(),
-                exit_code: Some(self.exit_code),
+                exit_code: self.exit_code,
                 truncated: false,
                 stopped_by_time: false,
             })
@@ -3158,7 +3606,7 @@ mod plan_runner_tests {
         let classified = classify_steps(&steps);
         let runner = Recorder {
             ran: Mutex::new(Vec::new()),
-            exit_code,
+            exit_code: Some(exit_code),
         };
         let answer = run_plan(&runner, "web", "проверка", &steps, &classified).await;
         let ran = runner.ran.into_inner().unwrap();
@@ -3182,6 +3630,23 @@ mod plan_runner_tests {
             "остановка на запретном шаге — не успех, агент не должен считать план выполненным"
         );
         assert_eq!(answer["notRun"].as_array().unwrap().len(), 2);
+    }
+
+    /// Шаг без кода завершения (убит сигналом) — неудача, а не успех (A7).
+    #[tokio::test]
+    async fn a_step_without_an_exit_code_stops_the_rest() {
+        let steps = vec!["make".to_string(), "systemctl restart app".to_string()];
+        let runner = Recorder {
+            ran: Mutex::new(Vec::new()),
+            exit_code: None,
+        };
+        let classified = classify_steps(&steps);
+        let answer = run_plan(&runner, "web", "проверка", &steps, &classified).await;
+        assert_eq!(answer["status"], "stopped");
+        assert_eq!(*runner.ran.lock().unwrap(), ["make"]);
+        let report = PlanReport::from_result("p", "web", &steps, &answer);
+        assert_eq!(report.steps[0].outcome, "failed");
+        assert_eq!(report.done, 0);
     }
 
     /// Ошибка шага тоже останавливает план: следующие не выполняются.
@@ -3216,7 +3681,7 @@ mod plan_runner_tests {
         let lenient: Vec<PlanStep> = classify_steps(&["ls /a".to_string(), "ls /b".to_string()]);
         let runner = Recorder {
             ran: Mutex::new(Vec::new()),
-            exit_code: 0,
+            exit_code: Some(0),
         };
 
         let answer = run_plan(&runner, "web", "проверка", &steps, &lenient).await;
@@ -3591,5 +4056,39 @@ mod service_tests {
         for action in ["start", "stop", "restart", "reload"] {
             assert!(SERVICE_ACTIONS.contains(&action), "{action}");
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    /// Файл не в UTF-8 не правится: копия и откат пишутся из этого текста (A7).
+    #[test]
+    fn a_file_that_is_not_utf8_is_refused() {
+        assert_eq!(as_text("/a", "ключ=1\n".into()).unwrap(), "ключ=1\n");
+        assert!(as_text("/a", vec![0xcf, 0xf0, 0xe8]).is_err());
+    }
+
+    /// Имя службы уходит в команды оболочки (ревью 2026-11-17, A5).
+    #[test]
+    fn a_unit_name_cannot_carry_a_command() {
+        for good in ["nginx", "php8.2-fpm", "getty@tty1.service", "a_b:c"] {
+            assert!(is_unit_name(good), "{good}");
+        }
+        for bad in ["", "nginx; id", "$(id)", "--root=/x", "a b", "a\nb", "a|b"] {
+            assert!(!is_unit_name(bad), "{bad}");
+        }
+    }
+
+    /// Набранная команда не должна управлять оболочкой (ревью 2026-11-17, A2).
+    #[test]
+    fn control_characters_in_a_typed_command_are_detected() {
+        for text in [
+            "ls\n", "ls\r", "ls\u{0f}", "a\u{3}b", "x\ty", "\u{1b}[A", "a\u{7f}", "\u{85}",
+        ] {
+            assert!(has_control_chars(text), "{text:?}");
+        }
+        assert!(!has_control_chars("mkfs.ext4 -L данные /dev/sdb1"));
     }
 }

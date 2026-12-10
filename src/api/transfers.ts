@@ -17,6 +17,21 @@ export interface TransferProgress {
   currentPath?: string;
 }
 
+/** Что внутри папки — для подтверждения удаления (#127). Ссылки считаются файлами, внутрь них не заходим. */
+export interface TreeStat {
+  files: number;
+  dirs: number;
+  bytes: number;
+}
+
+/** Итог удаления папки с содержимым. На `FAILED` — путь, где остановились, и код ошибки. */
+export interface RemoveReport {
+  status: "DONE" | "CANCELLED" | "FAILED";
+  removed: number;
+  failedPath?: string;
+  error?: string;
+}
+
 /** Сторона передачи для `transfer_tree`. */
 export type TreeEndpoint = { kind: "local" } | { kind: "remote"; sessionId: string };
 

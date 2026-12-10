@@ -213,7 +213,8 @@ test.describe("S2-S3 — Create identity + host", () => {
     await expect(listedHost).toHaveCount(1);
 
     await listedHost.getByTestId("host-actions-menu").click();
-    await listedHost.getByTitle("O'chirish").click();
+    // Меню рисуется поверх окна, вне строки.
+    await page.getByTestId("host-menu-delete").click();
     await page.getByRole("alertdialog").getByRole("button", { name: "O'chirish", exact: true }).click();
 
     await expect(listedHost).toHaveCount(0);
@@ -221,6 +222,50 @@ test.describe("S2-S3 — Create identity + host", () => {
 });
 
 test.describe("S214 — читающие команды с sudo для агента", () => {
+  test("включение AGENT из списка показывает сохранённые команды sudo целиком", async ({ page }) => {
+    const long = "journalctl -u nginx --since yesterday --no-pager --output short-iso --lines 500";
+    const state = {
+      identities: [] as MockIdentity[],
+      hosts: [
+        {
+          id: 1,
+          groupId: null,
+          name: "sudo-host",
+          hostname: "10.0.0.11",
+          port: 22,
+          username: "deploy",
+          identityId: null,
+          authMethod: "password",
+          color: null,
+          icon: null,
+          jumpHostId: null,
+          keepAliveInterval: 30,
+          description: null,
+          agentAccess: false,
+          agentSudoRead: `ufw status\n\n  ss -tlnp  \n${long}`,
+          lastConnectedAt: null,
+          createdAt: "2026-07-27T00:00:00Z",
+          updatedAt: "2026-07-27T00:00:00Z",
+        },
+      ] as MockHost[],
+    };
+    await mockTauriInvoke(page, makeHandlers(state));
+    await page.goto("/hosts");
+
+    await page.getByTestId("host-row").getByTestId("host-agent-access-row").click();
+    const sudo = page.getByTestId("host-agent-confirm-sudo");
+    await expect(sudo).toBeVisible();
+    const commands = sudo.locator("code");
+    await expect(commands).toHaveText(["ufw status", "ss -tlnp", long]);
+    await expect(commands.nth(2)).toHaveCSS("text-overflow", "clip");
+    await expect(page.getByTestId("host-agent-confirm-details").locator("li")).toHaveCount(3);
+
+    // Подтверждение возвращает доступ вместе с тем же списком, не меняя его.
+    await page.getByRole("button", { name: "Yoqish", exact: true }).click();
+    await expect.poll(() => state.hosts[0].agentAccess).toBe(true);
+    expect(state.hosts[0].agentSudoRead).toBe(`ufw status\n\n  ss -tlnp  \n${long}`);
+  });
+
   test("список появляется вместе с доступом агента и доезжает до backend", async ({
     page,
   }) => {
@@ -285,6 +330,16 @@ test.describe("S214 — читающие команды с sudo для аген�
     await checkbox.click();
     await expect(page.getByRole("alertdialog")).toBeVisible();
     expect(state.hosts[0].agentAccess).toBe(false);
+    // #242: окно перечисляет, что агент сможет, и фокус стоит на отмене.
+    const details = page.getByTestId("host-agent-confirm-details");
+    await expect(details.locator("li")).toHaveCount(2);
+    await expect(details).toContainText("parol va kalitlar bilan birga");
+    await expect(details).toContainText("faqat siz tasdiqlagandan keyin bajariladi");
+    await expect(details).toContainText("o'z AI-xizmatiga uzatishi mumkin");
+    await expect(details).toContainText("allaqachon tasdiqlangani oxirigacha bajariladi");
+    // Списка sudo у этого сервера нет — и пункта о нём нет.
+    await expect(page.getByTestId("host-agent-confirm-sudo")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Bekor qilish", exact: true })).toBeFocused();
 
     await page.getByRole("button", { name: "Bekor qilish", exact: true }).click();
     await expect(checkbox).not.toBeChecked();

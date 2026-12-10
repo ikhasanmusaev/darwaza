@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { ChevronRight, Fingerprint, Terminal, Globe, Monitor, Info } from "lucide-vue-next";
 import { useSettingsStore } from "../stores/settings";
 import { TERMINAL_THEMES } from "../lib/terminal-themes";
@@ -10,6 +10,7 @@ import MasterPasswordSection from "../components/MasterPasswordSection.vue";
 import SecretsPlaceSection from "../components/SecretsPlaceSection.vue";
 import CrashReportsSection from "../components/CrashReportsSection.vue";
 import LogsSection from "../components/LogsSection.vue";
+import AgentTrustDirsSection from "../components/AgentTrustDirsSection.vue";
 import PageHeader from "../components/PageHeader.vue";
 import SyncAccountSection from "../components/SyncAccountSection.vue";
 import { setLocale, type Locale } from "../i18n";
@@ -18,6 +19,7 @@ import { fontsApi } from "../api/settings";
 
 const { t, locale } = useI18n();
 const router = useRouter();
+const route = useRoute();
 const settings = useSettingsStore();
 
 /**
@@ -42,6 +44,24 @@ const terminalTheme = ref("dark-default");
 const defaultKeepAlive = ref(30);
 const appTheme = ref("dark");
 const activeSection = ref("account");
+
+/**
+ * Раздел можно назвать в адресе (`?section=account`) — так сюда ведёт строка
+ * состояния в боковой панели. Выбор раздела вручную убирает его из адреса,
+ * иначе повторный переход по той же ссылке ничего бы не менял.
+ */
+const SECTIONS = ["account", "terminal", "ssh", "appearance", "security", "hosts", "reports", "about"];
+watch(
+  () => route.query.section,
+  (v) => {
+    if (typeof v === "string" && SECTIONS.includes(v)) activeSection.value = v;
+  },
+  { immediate: true },
+);
+function selectSection(id: string) {
+  activeSection.value = id;
+  if (route.query.section !== undefined) void router.replace({ path: route.path });
+}
 const hostsProbe = ref(false);
 const decisionNotify = ref(true);
 
@@ -90,6 +110,14 @@ async function saveHostsProbe() {
 async function saveDecisionNotify() {
   await settings.set("notify.decision", decisionNotify.value ? "1" : "0");
 }
+
+// Тему меняют и из боковой панели: выбор здесь должен показывать то же самое.
+watch(
+  () => settings.get("app.theme"),
+  (v) => {
+    appTheme.value = v ?? "dark";
+  },
+);
 
 async function saveAppTheme() {
   await settings.set("app.theme", appTheme.value);
@@ -187,7 +215,7 @@ function saveLanguage() {
               : 'text-on-surface-muted hover:bg-surface-alt hover:text-on-surface'
           "
           :aria-current="activeSection === section[0] ? 'page' : undefined"
-          @click="activeSection = section[0]"
+          @click="selectSection(section[0])"
         >
           {{ t(section[1]) }}
         </button>
@@ -316,6 +344,7 @@ function saveLanguage() {
             v-model="appTheme"
             type="radio"
             value="dark"
+            data-testid="settings-theme-dark"
             class="accent-accent"
             @change="saveAppTheme"
           />
@@ -326,6 +355,7 @@ function saveLanguage() {
             v-model="appTheme"
             type="radio"
             value="light"
+            data-testid="settings-theme-light"
             class="accent-accent"
             @change="saveAppTheme"
           />
@@ -371,6 +401,7 @@ function saveLanguage() {
     <div v-show="activeSection === 'security'">
       <SecretsPlaceSection />
       <MasterPasswordSection />
+      <AgentTrustDirsSection />
     </div>
 
     <div v-show="activeSection === 'reports'">

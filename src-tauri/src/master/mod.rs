@@ -44,7 +44,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::RwLock;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -70,6 +70,11 @@ pub mod keys {
     pub const DATA_KEY_BY_RECOVERY_NONCE: &str = "security.master_data_key_rk_nonce";
     pub const DATA_KEY_BY_RECOVERY: &str = "security.master_data_key_rk";
 
+    /// Неудачные попытки подряд и конец паузы (Unix-миллисекунды). В базе, а не
+    /// в памяти: иначе перезапуск приложения давал новые попытки.
+    pub const FAILED_ATTEMPTS: &str = "security.master_failed_attempts";
+    pub const LOCKED_UNTIL: &str = "security.master_locked_until";
+
     /// Всё, что относится к мастер-паролю. Выключение убирает ровно этот
     /// список — забытый ключ здесь означал бы, что после выключения и
     /// повторного включения старая обёртка ключа восстановления лежит рядом с
@@ -87,6 +92,8 @@ pub mod keys {
         DATA_KEY_BY_PASSWORD,
         DATA_KEY_BY_RECOVERY_NONCE,
         DATA_KEY_BY_RECOVERY,
+        FAILED_ATTEMPTS,
+        LOCKED_UNTIL,
     ];
 }
 
@@ -153,15 +160,16 @@ impl Drop for DerivedKey {
 struct Inner {
     /// Ключ данных. `Some` — разблокировано. Живёт только в памяти.
     key: Option<DerivedKey>,
-    failed_attempts: u32,
-    /// Момент, до которого попытки отклоняются.
-    locked_until: Option<Instant>,
 }
 
 /// Состояние мастер-пароля. Хранится в `AppState`.
 #[derive(Clone, Default)]
 pub struct MasterKeyring {
     inner: Arc<RwLock<Inner>>,
+    /// Одна попытка за раз: от проверки паузы до записи исхода. Argon2 идёт
+    /// сотни миллисекунд, и без замка параллельные вызовы проходили проверку
+    /// паузы все разом (M2).
+    attempt: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Наименьшая длина нового мастер-пароля, в знаках (не в байтах). Единственное
@@ -246,6 +254,18 @@ async fn setting_bytes(db: &SqlitePool, key: &str) -> Result<Option<Vec<u8>>> {
                 .with_context(|| format!("настройка {key} повреждена"))?,
         )),
     }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Записать одно число вне чужой транзакции.
+async fn save(db: &SqlitePool, key: &str, value: impl std::fmt::Display) -> Result<()> {
+    let mut tx = db.begin().await?;
+    put(&mut tx, key, &value.to_string()).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn put(tx: &mut Tx<'_>, key: &str, value: &str) -> Result<()> {
@@ -432,16 +452,12 @@ impl MasterKeyring {
 
     pub async fn status(&self, db: &SqlitePool) -> Result<MasterStatus> {
         let inner = self.inner.read().await;
-        let left = inner
-            .locked_until
-            .and_then(|t| t.checked_duration_since(Instant::now()))
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let left = Self::lockout_left(db).await?.map_or(0, |d| d.as_secs());
         Ok(MasterStatus {
             enabled: Self::is_enabled(db).await?,
             unlocked: inner.key.is_some(),
             lockout_seconds_left: left,
-            failed_attempts: inner.failed_attempts,
+            failed_attempts: Self::failed_attempts(db).await?,
             totp_enabled: Self::is_totp_enabled(db).await?,
             recovery_key_set: Self::has_recovery_key(db).await?,
             min_length: MIN_PASSWORD_CHARS,
@@ -536,40 +552,85 @@ impl MasterKeyring {
 
         let mut inner = self.inner.write().await;
         inner.key = Some(data_key);
-        inner.failed_attempts = 0;
-        inner.locked_until = None;
+        drop(inner);
+        Self::forgive(db).await;
         Ok(())
     }
 
+    /// Сколько ещё длится пауза. Часы перевели назад — пауза всё равно не
+    /// длиннее `LOCKOUT`: иначе человек остался бы без хранилища на годы.
+    async fn lockout_left(db: &SqlitePool) -> Result<Option<Duration>> {
+        let Some(until) = setting_get(db, keys::LOCKED_UNTIL)
+            .await?
+            .and_then(|v| v.parse::<i64>().ok())
+        else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        if until.saturating_sub(now) > LOCKOUT.as_millis() as i64 {
+            save(db, keys::LOCKED_UNTIL, now + LOCKOUT.as_millis() as i64).await?;
+            return Ok(Some(LOCKOUT));
+        }
+        Ok(u64::try_from(until - now)
+            .ok()
+            .filter(|left| *left > 0)
+            .map(Duration::from_millis))
+    }
+
+    async fn failed_attempts(db: &SqlitePool) -> Result<u32> {
+        Ok(setting_get(db, keys::FAILED_ATTEMPTS)
+            .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
     /// Отказать, если идёт пауза после неудачных попыток.
-    async fn ensure_not_locked_out(&self) -> Result<()> {
-        let inner = self.inner.read().await;
-        if let Some(until) = inner.locked_until {
-            // Сколько осталось ждать, интерфейс знает из
-            // `MasterStatus.lockoutSecondsLeft` — дублировать число в
-            // тексте значит завести второй источник правды.
-            if until.checked_duration_since(Instant::now()).is_some() {
-                bail!(codes::MASTER_LOCKED_OUT);
-            }
+    async fn ensure_not_locked_out(&self, db: &SqlitePool) -> Result<()> {
+        // Сколько осталось ждать, интерфейс знает из
+        // `MasterStatus.lockoutSecondsLeft` — дублировать число в
+        // тексте значит завести второй источник правды.
+        if Self::lockout_left(db).await?.is_some() {
+            bail!(codes::MASTER_LOCKED_OUT);
         }
         Ok(())
     }
 
     /// Засчитать неудачную попытку и отказать нужным кодом.
-    async fn fail_attempt(&self, code: &'static str) -> anyhow::Error {
-        let mut inner = self.inner.write().await;
-        inner.failed_attempts += 1;
-        if inner.failed_attempts >= MAX_ATTEMPTS {
-            inner.locked_until = Some(Instant::now() + LOCKOUT);
-            inner.failed_attempts = 0;
-            return anyhow!(codes::MASTER_LOCKED_OUT);
+    async fn fail_attempt(&self, db: &SqlitePool, code: &'static str) -> anyhow::Error {
+        match Self::count_failure(db).await {
+            Ok(true) => anyhow!(codes::MASTER_LOCKED_OUT),
+            Ok(false) => anyhow!(code),
+            Err(e) => e,
         }
-        anyhow!(code)
+    }
+
+    /// `true` — это была последняя попытка, началась пауза.
+    async fn count_failure(db: &SqlitePool) -> Result<bool> {
+        let failed = Self::failed_attempts(db).await?.saturating_add(1);
+        if failed < MAX_ATTEMPTS {
+            save(db, keys::FAILED_ATTEMPTS, failed).await?;
+            return Ok(false);
+        }
+        save(db, keys::LOCKED_UNTIL, now_ms() + LOCKOUT.as_millis() as i64).await?;
+        save(db, keys::FAILED_ATTEMPTS, 0).await?;
+        Ok(true)
+    }
+
+    /// Вход удался — забыть неудачи. Не записалось — не повод не впускать.
+    async fn forgive(db: &SqlitePool) {
+        let done = sqlx::query("DELETE FROM settings WHERE key IN (?1, ?2)")
+            .bind(keys::FAILED_ATTEMPTS)
+            .bind(keys::LOCKED_UNTIL)
+            .execute(db)
+            .await;
+        if let Err(e) = done {
+            tracing::warn!(target: "master", "счётчик попыток не сброшен: {e}");
+        }
     }
 
     /// Проверить пароль и вернуть ключ из него.
     async fn password_kek(&self, db: &SqlitePool, password: &str) -> Result<DerivedKey> {
-        self.ensure_not_locked_out().await?;
+        self.ensure_not_locked_out(db).await?;
 
         let kek = self.derive_from_settings(db, password).await?;
         let nonce = setting_bytes(db, keys::VERIFIER_NONCE)
@@ -590,7 +651,7 @@ impl MasterKeyring {
                 }
                 Ok(kek)
             }
-            _ => Err(self.fail_attempt(codes::MASTER_WRONG_PASSWORD).await),
+            _ => Err(self.fail_attempt(db, codes::MASTER_WRONG_PASSWORD).await),
         }
     }
 
@@ -674,6 +735,7 @@ impl MasterKeyring {
             bail!(codes::MASTER_NOT_ENABLED);
         }
 
+        let _one_at_a_time = self.attempt.lock().await;
         let kek = self.password_kek(db, password).await?;
         let data_key = self.data_key_by_password(db, &kek).await?;
 
@@ -692,16 +754,15 @@ impl MasterKeyring {
                 bail!(codes::MASTER_TOTP_REQUIRED);
             }
             if !crate::totp::verify(&secret, &code)? {
-                let mut inner = self.inner.write().await;
-                inner.failed_attempts += 1;
-                bail!(codes::MASTER_TOTP_WRONG);
+                // Та же пауза, что у пароля: шесть цифр иначе перебираются (M1).
+                return Err(self.fail_attempt(db, codes::MASTER_TOTP_WRONG).await);
             }
         }
 
         let mut inner = self.inner.write().await;
         inner.key = Some(data_key);
-        inner.failed_attempts = 0;
-        inner.locked_until = None;
+        drop(inner);
+        Self::forgive(db).await;
         Ok(())
     }
 
@@ -750,8 +811,8 @@ impl MasterKeyring {
 
         let mut inner = self.inner.write().await;
         inner.key = None;
-        inner.failed_attempts = 0;
-        inner.locked_until = None;
+        drop(inner);
+        Self::forgive(db).await;
         Ok(())
     }
 
@@ -828,7 +889,8 @@ impl MasterKeyring {
             bail!(codes::MASTER_NOT_ENABLED);
         }
         check_new_password(new_password)?;
-        self.ensure_not_locked_out().await?;
+        let _one_at_a_time = self.attempt.lock().await;
+        self.ensure_not_locked_out(db).await?;
 
         // Опечатка в длине — не попытка подбора, и засчитывать её незачем:
         // человек, пропустивший знак, не должен ждать паузу.
@@ -847,7 +909,7 @@ impl MasterKeyring {
         let kek = recovery_kek(&raw)?;
         let data_key = match unwrap(&kek, &nonce, &wrapped) {
             Ok(key) => key,
-            Err(_) => return Err(self.fail_attempt(codes::MASTER_RECOVERY_WRONG).await),
+            Err(_) => return Err(self.fail_attempt(db, codes::MASTER_RECOVERY_WRONG).await),
         };
 
         let record = PasswordRecord::new(new_password, &data_key)?;
@@ -863,8 +925,8 @@ impl MasterKeyring {
 
         let mut inner = self.inner.write().await;
         inner.key = Some(data_key);
-        inner.failed_attempts = 0;
-        inner.locked_until = None;
+        drop(inner);
+        Self::forgive(db).await;
         Ok(printed)
     }
 
@@ -1239,6 +1301,96 @@ mod vault_tests {
             code(master.recover(&db, &wrong, "x-длинный-пароль").await),
             codes::MASTER_LOCKED_OUT,
             "после предела попыток — пауза"
+        );
+    }
+
+    /// Перезапуск приложения не даёт новых попыток (M2).
+    #[tokio::test]
+    async fn the_pause_survives_a_restart() {
+        let db = fresh_db().await;
+        vault_with_secret(&db).await;
+        for _ in 0..MAX_ATTEMPTS - 1 {
+            // Каждая попытка — «после перезапуска».
+            let fresh = MasterKeyring::new();
+            assert_eq!(
+                code(fresh.unlock(&db, "чужой-пароль-12!", None).await),
+                codes::MASTER_WRONG_PASSWORD
+            );
+        }
+        assert_eq!(
+            code(MasterKeyring::new().unlock(&db, "чужой-пароль-12!", None).await),
+            codes::MASTER_LOCKED_OUT
+        );
+        // Во время паузы не пускает и верный пароль.
+        let fresh = MasterKeyring::new();
+        assert_eq!(
+            code(fresh.unlock(&db, "пароль-мастер-12", None).await),
+            codes::MASTER_LOCKED_OUT
+        );
+        // Пауза кончилась — верный пароль открывает и сбрасывает счётчик.
+        save(&db, keys::LOCKED_UNTIL, now_ms() - 1).await.expect("часы");
+        fresh
+            .unlock(&db, "пароль-мастер-12", None)
+            .await
+            .expect("после паузы");
+        assert_eq!(setting_get(&db, keys::LOCKED_UNTIL).await.unwrap(), None);
+    }
+
+    /// Часы перевели назад — пауза не растягивается на годы.
+    #[tokio::test]
+    async fn a_clock_set_back_does_not_stretch_the_pause() {
+        let db = fresh_db().await;
+        save(&db, keys::LOCKED_UNTIL, now_ms() + 365 * 24 * 3600 * 1000)
+            .await
+            .expect("часы");
+        let left = MasterKeyring::lockout_left(&db).await.unwrap().unwrap();
+        assert!(left <= LOCKOUT);
+        let stored = setting_get(&db, keys::LOCKED_UNTIL).await.unwrap().unwrap();
+        assert!(stored.parse::<i64>().unwrap() <= now_ms() + LOCKOUT.as_millis() as i64);
+    }
+
+    /// Параллельные попытки не проходят проверку паузы разом (M2).
+    #[tokio::test]
+    async fn parallel_attempts_share_one_limit() {
+        let db = fresh_db().await;
+        let master = vault_with_secret(&db).await;
+        master.lock().await;
+        let tries: Vec<_> = (0..MAX_ATTEMPTS * 2)
+            .map(|_| {
+                let (master, db) = (master.clone(), db.clone());
+                tokio::spawn(async move { master.unlock(&db, "чужой-пароль-12!", None).await })
+            })
+            .collect();
+        let mut checked = 0;
+        for t in tries {
+            if code(t.await.unwrap()) == codes::MASTER_WRONG_PASSWORD {
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, MAX_ATTEMPTS - 1);
+    }
+
+    /// Неверный код второго фактора ведёт к той же паузе (M1).
+    #[tokio::test]
+    async fn guessing_the_second_factor_leads_to_a_pause() {
+        let db = fresh_db().await;
+        let master = MasterKeyring::new();
+        master.enable(&db, "пароль-мастер-12").await.expect("включение");
+        let config = crate::totp::TotpConfig {
+            secret: crate::totp::generate_secret().expect("секрет"),
+            ..Default::default()
+        };
+        master.set_totp(&db, &config).await.expect("второй фактор");
+        master.lock().await;
+        for _ in 0..MAX_ATTEMPTS - 1 {
+            assert_eq!(
+                code(master.unlock(&db, "пароль-мастер-12", Some("не код")).await),
+                codes::MASTER_TOTP_WRONG
+            );
+        }
+        assert_eq!(
+            code(master.unlock(&db, "пароль-мастер-12", Some("не код")).await),
+            codes::MASTER_LOCKED_OUT
         );
     }
 

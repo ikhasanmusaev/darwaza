@@ -4,7 +4,7 @@ name = "darwaza"
 # строки `cargo run` не знает, какую запускать, и падает — а `tauri dev`
 # зовёт именно его.
 default-run = "darwaza"
-version = "0.1.2"
+version = "0.2.0"
 description = "Darwaza — local-first SSH client"
 license = "GPL-3.0-or-later"
 authors = ["Ikhasan Musaev <contact@darwaza.uz>"]
@@ -21,6 +21,8 @@ tauri-build = { version = "2", features = [] }
 # Tauri core
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+# Один экземпляр: повторный запуск поднимает уже открытое окно, а не плодит процессы.
+tauri-plugin-single-instance = "2"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -101,8 +103,8 @@ split-debuginfo = "unpacked"
 # Windows и macOS. Раньше она стояла общей, и сборка под эти системы падала
 # бы на первом же `cargo build` — просто никто не пробовал.
 
-# Нужен тестам прав доступа: проверить 0600 можно, только сбросив umask.
-[target.'cfg(unix)'.dev-dependencies]
+# Имена владельцев файлов (sftp/owners.rs); тестам прав доступа — umask.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -118,6 +120,11 @@ keyring = { version = "3.6", features = ["linux-native-sync-persistent"] }
 # Буфер обмена читаем через GTK, а не через WebView: см. commands/clipboard.rs.
 # Версия та же, что у tauri/wry, — второго GTK в сборку не попадает.
 gtk = "0.18"
+
+# Перетаскивание файлов наружу (#124). На Linux — свой код на GTK
+# (drag_out/system.rs), поэтому там библиотеки нет.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+drag = "2.1.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Windows Credential Manager — часть системы, ставить и настраивать нечего.
@@ -150,9 +157,28 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = [
   "std",
   "NSArray",
+  "NSBundle",
   "NSData",
   "NSDictionary",
+  "NSError",
   "NSString",
 ] }
+# Уведомление «ждут решения» (#252) через системный центр уведомлений.
+# Плагин уведомлений на macOS идёт через notify-rust → NSUserNotification:
+# этот API снят с поддержки с macOS 11, разрешения не спрашивает (плагин
+# всегда отвечает «разрешено») и о клике не сообщает. См. attention.rs.
+# Версии те же, что уже есть в Cargo.lock через tauri.
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "UNNotification",
+  "UNNotificationContent",
+  "UNNotificationRequest",
+  "UNNotificationResponse",
+  "UNNotificationSound",
+  "UNNotificationTrigger",
+  "UNUserNotificationCenter",
+] }
+block2 = "0.6"
 
 [dev-dependencies]

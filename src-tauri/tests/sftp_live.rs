@@ -183,7 +183,7 @@ async fn clipboard_image_file_is_private_and_exclusive() {
     let path = format!("/tmp/darwaza-live-paste-{}.png", std::process::id());
     let attributes = || FileAttributes {
         permissions: Some(0o600),
-        ..FileAttributes::default()
+        ..FileAttributes::empty()
     };
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
 
@@ -203,6 +203,49 @@ async fn clipboard_image_file_is_private_and_exclusive() {
             .is_err(),
         "существующий файл перезаписываться не должен"
     );
+
+    sftp.remove_file(path).await.expect("cleanup");
+}
+
+/// Смена прав не трогает содержимое (ревью 2026-12-04).
+///
+/// `FileAttributes::default()` в russh-sftp — заглушка с `size: Some(0)` и
+/// нулевыми владельцем и датами; в SETSTAT она обрезала бы файл до нуля.
+/// Здесь — то, что делает `sftp_chmod`: только права.
+#[tokio::test]
+#[ignore = "требует локальный sshd на 2222 — см. docs/05-manual-testing/ssh-live-test.md"]
+async fn chmod_keeps_the_content_size_and_date() {
+    use russh_sftp::protocol::FileAttributes;
+
+    let session = connect().await;
+    let sftp = open_sftp(&session).await;
+    let path = format!("/tmp/darwaza-live-chmod-{}.txt", std::process::id());
+    let mut file = sftp.create(path.clone()).await.expect("create");
+    file.write_all(b"server config\n").await.expect("write");
+    file.shutdown().await.expect("close");
+    let before = sftp.metadata(path.clone()).await.expect("metadata");
+
+    let only_mode = FileAttributes {
+        permissions: Some(0o640),
+        ..FileAttributes::empty()
+    };
+    sftp.set_metadata(path.clone(), only_mode)
+        .await
+        .expect("chmod");
+
+    let after = sftp.metadata(path.clone()).await.expect("metadata");
+    assert_eq!(after.permissions.expect("permissions") & 0o777, 0o640);
+    assert_eq!(after.size, before.size, "chmod обрезал файл");
+    assert_eq!(after.mtime, before.mtime, "chmod сменил дату");
+    assert_eq!(after.uid, before.uid, "chmod сменил владельца");
+    let mut text = String::new();
+    sftp.open(path.clone())
+        .await
+        .expect("open")
+        .read_to_string(&mut text)
+        .await
+        .expect("read");
+    assert_eq!(text, "server config\n");
 
     sftp.remove_file(path).await.expect("cleanup");
 }

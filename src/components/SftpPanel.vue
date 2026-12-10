@@ -1,13 +1,11 @@
 <script setup lang="ts">
+import { ownDragOut } from "../lib/dragOut";
 import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   X,
   ArrowUp,
   RefreshCw,
-  Folder,
-  FileIcon,
-  Link2,
   FolderPlus,
   Pencil,
   Trash2,
@@ -16,26 +14,30 @@ import {
   Eye,
   EyeOff,
   Copy,
+  Loader2,
+  FilePenLine,
 } from "lucide-vue-next";
 import { localFsApi, type LocalEntry } from "../api/localfs";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useTransfersStore } from "../stores/transfers";
 import { useSftpStore } from "../stores/sftp";
+import { useFileEditStore } from "../stores/file_edit";
 import type { SftpEntry } from "../api/sftp";
+import type { FileEntry } from "../stores/files";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import FileListPane from "./FileListPane.vue";
 import { errorText } from "../lib/errors";
-import { formatBytes, formatModified, isHidden, permString } from "../lib/files";
 import { writeClipboardText } from "../api/clipboard";
 import type { TreeEndpoint } from "../api/transfers";
 import { useConflictsStore } from "../stores/conflicts";
+import { useTreeDelete } from "../lib/treeDelete";
 import { planTransfers, type OnConflict } from "../lib/transferPlan";
-import { isPicked, nextSelection, type SelectionState } from "../lib/selection";
-import { isMacOS } from "../lib/platform";
+import { isPicked, type SelectionState } from "../lib/selection";
 
 const props = defineProps<{ sessionId: string }>();
 const emit = defineEmits<{ close: [] }>();
 
-const { t, locale } = useI18n();
+const { t } = useI18n();
 const store = useSftpStore();
 
 /* ---- Локальная сторона (view-state, в Pinia не выносим: живёт только с панелью) ---- */
@@ -79,15 +81,10 @@ watch(
   },
 );
 
-const visibleLocal = computed(() =>
-  store.showHidden ? localEntries.value : localEntries.value.filter((e) => !isHidden(e.name)),
-);
-const visibleRemote = computed(() => {
+const filteredRemote = computed(() => {
   const needle = filter.value.trim().toLocaleLowerCase();
   return remote.value.entries.filter(
-    (e) =>
-      (store.showHidden || !isHidden(e.name)) &&
-      (!needle || e.name.toLocaleLowerCase().includes(needle)),
+    (entry) => !needle || entry.name.toLocaleLowerCase().includes(needle),
   );
 });
 
@@ -114,8 +111,8 @@ async function copyRemotePath() {
   }
 }
 
-async function onRemoteDblClick(e: SftpEntry) {
-  await store.enter(props.sessionId, e);
+async function onRemoteDblClick(entry: FileEntry) {
+  await store.enter(props.sessionId, { ...entry, permissions: entry.permissions ?? null });
 }
 
 /* ---- Перетаскивание из системного файлового менеджера (#124a) ---- */
@@ -126,8 +123,8 @@ async function onRemoteDblClick(e: SftpEntry) {
  * ОС сообщает только координаты курсора, поэтому попадание считаем сами:
  * событие приходит мимо DOM, обычный `drop` на элементе тут не срабатывает.
  */
-const localZone = ref<HTMLElement | null>(null);
-const remoteZone = ref<HTMLElement | null>(null);
+const localZone = ref<InstanceType<typeof FileListPane> | null>(null);
+const remoteZone = ref<InstanceType<typeof FileListPane> | null>(null);
 let unlistenOsDrag: (() => void) | null = null;
 
 /** Физические пиксели ОС → CSS-пиксели страницы. */
@@ -153,7 +150,8 @@ async function initOsDragDrop() {
   unlistenOsDrag = await webview.onDragDropEvent(async (event) => {
     const payload = event.payload;
 
-    if (payload.type === "leave") {
+    // Своё перетаскивание наружу: отпущенное над панелью не заливаем обратно.
+    if (payload.type === "leave" || ownDragOut.value) {
       dropTarget.value = null;
       return;
     }
@@ -161,14 +159,14 @@ async function initOsDragDrop() {
       const { x, y } = payload.position;
       // Подсвечиваем только серверную панель: перетащить файл из системы
       // в локальную папку — работа файлового менеджера, не наша.
-      dropTarget.value = hits(remoteZone.value, x, y) ? "remote" : null;
+      dropTarget.value = hits(remoteZone.value?.getListElement() ?? null, x, y) ? "remote" : null;
       return;
     }
     if (payload.type !== "drop") return;
 
     const { x, y } = payload.position;
     dropTarget.value = null;
-    if (!hits(remoteZone.value, x, y)) return;
+    if (!hits(remoteZone.value?.getListElement() ?? null, x, y)) return;
 
     dragError.value = null;
     // Файл это или папка, backend смотрит сам: система отдаёт только пути.
@@ -254,15 +252,25 @@ watch(
   },
 );
 
-/** Модификатор «добавить к выбору»: ⌘ на Mac, Ctrl на остальных. */
-function pickMods(ev: MouseEvent) {
-  return { toggle: isMacOS() ? ev.metaKey : ev.ctrlKey, range: ev.shiftKey };
+function onLocalSelection(state: SelectionState<LocalEntry>) {
+  localSel.value = state;
 }
-function pickLocal(e: LocalEntry, ev: MouseEvent) {
-  localSel.value = nextSelection(visibleLocal.value, localSel.value, e, pickMods(ev));
+function asRemoteEntry(entry: FileEntry): SftpEntry {
+  return { ...entry, permissions: entry.permissions ?? null };
 }
-function pickRemote(e: SftpEntry, ev: MouseEvent) {
-  remoteSel.value = nextSelection(visibleRemote.value, remoteSel.value, e, pickMods(ev));
+function onRemoteSelection(state: SelectionState<FileEntry>) {
+  remoteSel.value = {
+    picked: state.picked.map(asRemoteEntry),
+    anchor: state.anchor ? asRemoteEntry(state.anchor) : null,
+  };
+}
+function onLocalEnter(entry: LocalEntry) {
+  if (entry.kind === "dir") void openLocal(entry.path);
+}
+function onRemoteDelete() {
+  if (remoteSel.value.picked.length && deleteRunning.value === null) {
+    askDelete([...remoteSel.value.picked]);
+  }
 }
 
 onMounted(() => {
@@ -373,9 +381,9 @@ function startMkdir() {
 const canRename = computed(() => remoteSel.value.picked.length === 1);
 
 function startRename() {
-  if (!remoteSelected.value || !canRename.value) return;
+  if (!canRename.value) return;
   promptMode.value = "rename";
-  promptValue.value = remoteSelected.value.name;
+  promptValue.value = remoteSel.value.picked[0].name;
   opError.value = null;
 }
 
@@ -388,7 +396,7 @@ async function submitPrompt() {
   const name = promptValue.value.trim();
   if (!name) return;
   const mode = promptMode.value;
-  const target = remoteSelected.value;
+  const target = canRename.value ? remoteSel.value.picked[0] : null;
   opError.value = null;
   try {
     if (mode === "mkdir") {
@@ -402,35 +410,120 @@ async function submitPrompt() {
   }
 }
 
-const toDelete = ref<SftpEntry[] | null>(null);
+/** Править в своём редакторе (#271): один обычный файл на сервере. */
+const fileEdit = useFileEditStore();
+const editTarget = computed(() => {
+  const picked = remoteSel.value.picked;
+  return picked.length === 1 && picked[0].kind === "file" ? picked[0] : null;
+});
+const editOpening = ref(false);
 
-const deleteDescription = computed(() => {
-  const list = toDelete.value;
-  if (!list || list.length === 0) return t("dialog.deleteDescription");
-  if (list.length === 1) return `${list[0].name} — ${t("dialog.deleteDescription")}`;
-  return t("sftp.deleteMany", { count: list.length });
+async function openInEditor() {
+  const target = editTarget.value;
+  if (!target || editOpening.value) return;
+  editOpening.value = true;
+  opError.value = null;
+  try {
+    if (!(await fileEdit.open(props.sessionId, target.path))) opError.value = fileEdit.error;
+  } finally {
+    editOpening.value = false;
+  }
+}
+
+// Папка с содержимым — после подтверждения с числом файлов (#127).
+const {
+  targets: toDelete,
+  counting: deleteCounting,
+  running: deleteRunning,
+  description: deleteDescription,
+  ask: askDelete,
+  close: closeDelete,
+  confirm: confirmDeleteTargets,
+  stop: stopDelete,
+} = useTreeDelete<SftpEntry>({
+  stat: (e) => store.treeStat(props.sessionId, e.path),
+  removeOne: async (e) => {
+    try {
+      await store.remove(props.sessionId, e.path, e.kind === "dir");
+      return null;
+    } catch (err) {
+      return errorText(err);
+    }
+  },
+  removeTree: (e, opId) => store.removeTree(props.sessionId, e.path, opId),
+  report: (message) => {
+    opError.value = message;
+  },
 });
 
 async function onConfirmDelete() {
-  const targets = toDelete.value ?? [];
-  toDelete.value = null;
   opError.value = null;
-  for (const target of targets) {
-    try {
-      await store.remove(props.sessionId, target.path, target.kind === "dir");
-    } catch (e) {
-      // Сервер на непустую папку отвечает общей ошибкой, без причины. Удаление
-      // намеренно не рекурсивное, и человеку надо сказать, что делать.
-      opError.value = target.kind === "dir" ? t("sftp.deleteDirFailed") : errorText(e);
-    }
-  }
+  await confirmDeleteTargets();
   remoteSel.value = { picked: [], anchor: null };
 }
 
-function iconFor(kind: string) {
-  if (kind === "dir") return Folder;
-  if (kind === "symlink") return Link2;
-  return FileIcon;
+const localPromptOpen = ref(false);
+const localPromptValue = ref("");
+const localOpError = ref<string | null>(null);
+const localCanRename = computed(() => localSel.value.picked.length === 1);
+
+function startLocalRename() {
+  if (!localCanRename.value) return;
+  localPromptValue.value = localSel.value.picked[0].name;
+  localPromptOpen.value = true;
+  localOpError.value = null;
+}
+
+async function submitLocalRename() {
+  const name = localPromptValue.value.trim();
+  const target = localCanRename.value ? localSel.value.picked[0] : null;
+  if (!name || !target) return;
+  localOpError.value = null;
+  try {
+    await localFsApi.rename(target.path, name);
+    localPromptOpen.value = false;
+    await openLocal(localPath.value);
+  } catch (error) {
+    localOpError.value = errorText(error);
+  }
+}
+
+const {
+  targets: localToDelete,
+  counting: localDeleteCounting,
+  running: localDeleteRunning,
+  description: localDeleteDescription,
+  ask: askLocalDelete,
+  close: closeLocalDelete,
+  confirm: confirmLocalDelete,
+  stop: stopLocalDelete,
+} = useTreeDelete<LocalEntry>({
+  stat: (entry) => localFsApi.treeStat(entry.path),
+  removeOne: async (entry) => {
+    try {
+      await localFsApi.remove(entry.path, entry.kind === "dir");
+      await openLocal(localPath.value);
+      return null;
+    } catch (error) {
+      return errorText(error);
+    }
+  },
+  removeTree: async (entry, opId) => {
+    try {
+      return await localFsApi.removeTree(entry.path, opId);
+    } finally {
+      await openLocal(localPath.value);
+    }
+  },
+  report: (message) => {
+    localOpError.value = message;
+  },
+});
+
+async function onConfirmLocalDelete() {
+  localOpError.value = null;
+  await confirmLocalDelete();
+  localSel.value = { picked: [], anchor: null };
 }
 </script>
 
@@ -464,6 +557,21 @@ function iconFor(kind: string) {
       {{ note }}
     </div>
     <div
+      v-if="deleteRunning"
+      class="mx-3 mt-2 flex items-center gap-2 bg-surface-alt border border-edge text-on-surface text-xs rounded px-2 py-1.5"
+      data-testid="sftp-deleting"
+    >
+      <Loader2 :size="12" class="animate-spin shrink-0" />
+      <span class="flex-1 truncate">{{ t("sftp.deleteRunning", { name: deleteRunning.name }) }}</span>
+      <button
+        type="button"
+        class="shrink-0 px-2 py-0.5 rounded-r6 border border-edge hover:bg-edge-subtle"
+        @click="stopDelete()"
+      >
+        {{ t("sftp.deleteStop") }}
+      </button>
+    </div>
+    <div
       v-if="opError"
       class="mx-3 mt-2 bg-danger-soft border border-danger/40 text-danger-text text-xs rounded px-2 py-1.5"
     >
@@ -493,57 +601,81 @@ function iconFor(kind: string) {
           >
             <RefreshCw :size="14" />
           </button>
-          <code class="ml-1 text-[11px] text-on-surface-muted truncate" :title="localPath">
-            {{ localPath }}
-          </code>
-        </div>
-
-        <div
-          ref="localZone"
-          class="flex-1 overflow-auto min-h-0 transition-colors"
-          data-testid="local-dropzone"
-          :class="dropTarget === 'local' ? 'bg-accent/10 ring-1 ring-inset ring-accent' : ''"
-          @dragover="onDragOver('local', $event)"
-          @dragleave="dropTarget = null"
-          @drop.prevent="onDrop('local')"
-        >
-          <p v-if="localLoading" class="px-3 py-2 text-xs text-on-surface-muted">
-            {{ t("common.loading") }}
-          </p>
-          <p v-else-if="localError" class="px-3 py-2 text-xs text-danger-text">
-            {{ localError }}
-          </p>
           <button
-            v-for="e in visibleLocal"
-            v-else
-            :key="e.path"
             type="button"
-            draggable="true"
-            data-testid="local-entry"
-            class="w-full flex items-center gap-2 px-3 py-1 text-left text-xs hover:bg-surface-alt"
-            :class="
-              isPicked(localSel.picked, e)
-                ? 'bg-surface-alt text-on-surface'
-                : 'text-on-surface-muted'
-            "
-            :aria-selected="isPicked(localSel.picked, e)"
-            @dragstart="onDragStart('local', e)"
-            @dragend="onDragEnd"
-            @click="pickLocal(e, $event)"
-            @dblclick="e.kind === 'dir' ? openLocal(e.path) : undefined"
+            class="p-1 rounded hover:bg-surface-alt text-on-surface-muted disabled:opacity-40"
+            :title="t('sftp.rename')"
+            :disabled="!localCanRename"
+            data-testid="local-rename"
+            @click="startLocalRename"
           >
-            <component
-              :is="iconFor(e.kind)"
-              :size="14"
-              class="shrink-0"
-              :class="e.kind === 'dir' ? 'text-warning' : ''"
-            />
-            <span class="truncate">{{ e.name }}</span>
-            <span v-if="e.kind === 'file'" class="ml-auto shrink-0 text-on-surface-muted">
-              {{ formatBytes(e.size) }}
-            </span>
+            <Pencil :size="14" />
+          </button>
+          <button
+            type="button"
+            class="p-1 rounded hover:bg-danger-soft text-on-surface-muted hover:text-danger-text disabled:opacity-40"
+            :title="t('sftp.delete')"
+            :disabled="localSel.picked.length === 0 || localDeleteRunning !== null"
+            data-testid="local-delete"
+            @click="askLocalDelete([...localSel.picked])"
+          >
+            <Trash2 :size="14" />
           </button>
         </div>
+        <div v-if="localOpError" class="mx-2 mt-2 bg-danger-soft border border-danger/40 text-danger-text text-xs rounded px-2 py-1.5">
+          {{ localOpError }}
+        </div>
+        <div v-if="localDeleteRunning" class="mx-2 mt-2 flex items-center gap-2 bg-surface-alt border border-edge text-xs rounded px-2 py-1.5">
+          <Loader2 :size="12" class="animate-spin shrink-0" />
+          <span class="flex-1 truncate">{{ t("sftp.deleteRunning", { name: localDeleteRunning.name }) }}</span>
+          <button type="button" class="shrink-0 px-2 py-0.5 rounded-r6 border border-edge" @click="stopLocalDelete()">
+            {{ t("sftp.deleteStop") }}
+          </button>
+        </div>
+        <form v-if="localPromptOpen" class="flex items-center gap-1 px-2 py-1.5 border-b border-edge" @submit.prevent="submitLocalRename">
+          <input
+            v-model="localPromptValue"
+            class="flex-1 min-w-0 bg-surface border border-edge rounded px-2 py-1 text-xs focus:outline-none focus:border-accent"
+            :placeholder="t('sftp.renamePrompt')"
+            data-testid="local-prompt"
+            @keydown.esc.prevent="localPromptOpen = false"
+          />
+          <button type="submit" class="px-2 py-1 text-xs rounded bg-accent text-on-accent" :disabled="!localPromptValue.trim()">
+            {{ t("form.save") }}
+          </button>
+        </form>
+
+        <FileListPane
+          ref="localZone"
+          :entries="localEntries"
+          :path="localPath"
+          :picked="localSel.picked"
+          :selected="localSel.anchor"
+          :show-hidden="store.showHidden"
+          entry-test-id="local-entry"
+          list-test-id="local-dropzone"
+          path-test-id="local-path"
+          parent-test-id="local-parent"
+          sort-prefix="local"
+          :empty-text="t('sftp.empty')"
+          :loading="localLoading"
+          :loading-text="t('common.loading')"
+          :error="localError"
+          :drop-hover="dropTarget === 'local'"
+          compact
+          @selection-change="onLocalSelection"
+          @enter="onLocalEnter"
+          @up="localUp"
+          @refresh="openLocal(localPath)"
+          @rename="startLocalRename"
+          @delete="askLocalDelete([...localSel.picked])"
+          @navigate="openLocal"
+          @dragstart="onDragStart('local', $event)"
+          @dragend="onDragEnd"
+          @dragover="onDragOver('local', $event)"
+          @dragleave="dropTarget = null"
+          @drop="onDrop('local')"
+        />
       </section>
 
       <!-- Кнопки передачи -->
@@ -609,10 +741,22 @@ function iconFor(kind: string) {
           </button>
           <button
             type="button"
+            class="p-1 rounded hover:bg-surface-alt text-on-surface-muted disabled:opacity-40"
+            :title="t('fileEdit.open')"
+            :aria-label="t('fileEdit.open')"
+            :disabled="!editTarget || editOpening"
+            data-testid="sftp-edit"
+            @click="openInEditor"
+          >
+            <component :is="editOpening ? Loader2 : FilePenLine" :size="14" :class="editOpening ? 'animate-spin' : ''" />
+          </button>
+          <button
+            type="button"
             class="p-1 rounded hover:bg-danger-soft text-on-surface-muted hover:text-danger-text disabled:opacity-40"
             :title="t('sftp.delete')"
-            :disabled="remoteSel.picked.length === 0"
-            @click="toDelete = [...remoteSel.picked]"
+            :disabled="remoteSel.picked.length === 0 || deleteRunning !== null"
+            data-testid="sftp-delete"
+            @click="askDelete([...remoteSel.picked])"
           >
             <Trash2 :size="14" />
           </button>
@@ -635,9 +779,6 @@ function iconFor(kind: string) {
           >
             <component :is="store.showHidden ? Eye : EyeOff" :size="14" />
           </button>
-          <code class="ml-1 text-[11px] text-on-surface-muted truncate" :title="remote.path">
-            {{ remote.path }}
-          </code>
         </div>
         <div class="px-2 py-1 border-b border-edge">
           <input
@@ -682,68 +823,38 @@ function iconFor(kind: string) {
           </button>
         </div>
 
-        <div
+        <FileListPane
           ref="remoteZone"
-          class="flex-1 overflow-auto min-h-0 transition-colors"
-          data-testid="remote-dropzone"
-          :class="dropTarget === 'remote' ? 'bg-accent/10 ring-1 ring-inset ring-accent' : ''"
+          :entries="filteredRemote"
+          :path="remote.path"
+          :picked="remoteSel.picked"
+          :selected="remoteSel.anchor"
+          :show-hidden="store.showHidden"
+          entry-test-id="remote-entry"
+          list-test-id="remote-dropzone"
+          path-test-id="remote-path"
+          parent-test-id="remote-parent"
+          sort-prefix="remote"
+          :empty-text="remote.entries.length === 0 ? t('sftp.empty') : t('sftp.nothingMatches')"
+          :loading="remote.loading"
+          :loading-text="t('common.loading')"
+          :error="remote.error"
+          :drop-hover="dropTarget === 'remote'"
+          compact
+          show-permissions
+          @selection-change="onRemoteSelection"
+          @enter="onRemoteDblClick"
+          @up="store.goUp(props.sessionId)"
+          @refresh="store.refresh(props.sessionId)"
+          @rename="startRename"
+          @delete="onRemoteDelete"
+          @navigate="store.open(props.sessionId, $event)"
+          @dragstart="onDragStart('remote', $event)"
+          @dragend="onDragEnd"
           @dragover="onDragOver('remote', $event)"
           @dragleave="dropTarget = null"
-          @drop.prevent="onDrop('remote')"
-        >
-          <p v-if="remote.loading" class="px-3 py-2 text-xs text-on-surface-muted">
-            {{ t("common.loading") }}
-          </p>
-          <p v-else-if="remote.error" class="px-3 py-2 text-xs text-danger-text">
-            {{ remote.error }}
-          </p>
-          <p
-            v-else-if="visibleRemote.length === 0"
-            class="px-3 py-2 text-xs text-on-surface-muted"
-          >
-            {{ remote.entries.length === 0 ? t("sftp.empty") : t("sftp.nothingMatches") }}
-          </p>
-          <button
-            v-for="e in visibleRemote"
-            v-else
-            :key="e.path"
-            type="button"
-            draggable="true"
-            data-testid="remote-entry"
-            class="w-full flex items-center gap-2 px-3 py-1 text-left text-xs hover:bg-surface-alt"
-            :class="
-              isPicked(remoteSel.picked, e)
-                ? 'bg-surface-alt text-on-surface'
-                : 'text-on-surface-muted'
-            "
-            :title="[permString(e.permissions), formatModified(e.modified, locale)].filter(Boolean).join('  ')"
-            :aria-selected="isPicked(remoteSel.picked, e)"
-            @dragstart="onDragStart('remote', e)"
-            @dragend="onDragEnd"
-            @click="pickRemote(e, $event)"
-            @dblclick="onRemoteDblClick(e)"
-          >
-            <component
-              :is="iconFor(e.kind)"
-              :size="14"
-              class="shrink-0"
-              :class="e.kind === 'dir' ? 'text-warning' : ''"
-            />
-            <span class="truncate">{{ e.name }}</span>
-            <span class="ml-auto shrink-0 text-on-surface-muted tabular-nums">
-              {{ e.kind === "file" ? formatBytes(e.size) : "" }}
-            </span>
-            <span
-              class="hidden xl:inline shrink-0 w-24 text-right text-on-surface-muted tabular-nums"
-              data-testid="remote-entry-modified"
-            >
-              {{ formatModified(e.modified, locale) }}
-            </span>
-            <span class="hidden xl:inline shrink-0 font-mono text-[10px] text-on-surface-muted">
-              {{ permString(e.permissions) }}
-            </span>
-          </button>
-        </div>
+          @drop="onDrop('remote')"
+        />
       </section>
     </div>
 
@@ -753,14 +864,27 @@ function iconFor(kind: string) {
       :description="deleteDescription"
       :confirm-label="t('form.delete')"
       :cancel-label="t('form.cancel')"
+      :confirm-disabled="deleteCounting"
       variant="danger"
       @update:open="
         (v: boolean) => {
-          if (!v) toDelete = null;
+          if (!v) closeDelete();
         }
       "
       @confirm="onConfirmDelete"
-      @cancel="toDelete = null"
+      @cancel="closeDelete()"
+    />
+    <ConfirmDialog
+      :open="localToDelete !== null"
+      :title="t('dialog.deleteTitle')"
+      :description="localDeleteDescription"
+      :confirm-label="t('form.delete')"
+      :cancel-label="t('form.cancel')"
+      :confirm-disabled="localDeleteCounting"
+      variant="danger"
+      @update:open="(value: boolean) => { if (!value) closeLocalDelete(); }"
+      @confirm="onConfirmLocalDelete"
+      @cancel="closeLocalDelete()"
     />
   </div>
 </template>

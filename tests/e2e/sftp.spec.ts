@@ -65,6 +65,14 @@ function makeHandlers(calls: string[], settings: Record<string, string> = {}) {
     local_home: () => "/home/tester",
     local_parent: () => "/home",
     local_list: () => LOCAL_ENTRIES,
+    local_rename: (args: any) => {
+      calls.push(`lrename:${args.path}->${args.newName}`);
+      return "renamed";
+    },
+    local_remove: (args: any) => {
+      calls.push(`lremove:${args.path}:${args.isDir}`);
+    },
+    local_tree_stat: () => ({ files: 0, dirs: 0, bytes: 0 }),
     transfer_tree: (args: any) => {
       calls.push(
         `tree:${args.source.kind}:${args.sourcePath}:${args.isDir ? "dir" : "file"}->${args.target.kind}:${args.targetDir}` +
@@ -134,6 +142,27 @@ test.describe("S13 — SFTP file browser", () => {
     await expect
       .poll(() => calls.find((c) => c.startsWith("tree:remote")))
       .toBe("tree:remote:/root/app.conf:file->local:/home/tester");
+  });
+
+  test("общая локальная панель переименовывает по F2 и удаляет по Delete после подтверждения", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, makeHandlers(calls));
+    await page.goto("/hosts");
+    await openPanel(page);
+
+    const notes = page.getByTestId("local-entry").filter({ hasText: "notes.txt" });
+    await notes.click();
+    await notes.press("F2");
+    await page.getByTestId("local-prompt").fill("notes-shared.txt");
+    await page.getByTestId("local-prompt").press("Enter");
+    await expect.poll(() => calls).toContain("lrename:/home/tester/notes.txt->notes-shared.txt");
+
+    await notes.click();
+    await notes.press("Delete");
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    expect(calls.some((call) => call.startsWith("lremove:"))).toBe(false);
+    await page.getByRole("button", { name: "O'chirish", exact: true }).click();
+    await expect.poll(() => calls).toContain("lremove:/home/tester/notes.txt:false");
   });
 
   test("папка передаётся целиком — кнопкой и перетаскиванием", async ({ page }) => {

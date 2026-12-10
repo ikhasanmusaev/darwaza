@@ -105,6 +105,25 @@ pub mod codes {
     pub const SSH_KEY_UNREADABLE: &str = "errors.sshKeyUnreadable";
     pub const SSH_TOO_MANY_ROUNDS: &str = "errors.sshTooManyRounds";
     pub const SSH_COMMAND_TIMEOUT: &str = "errors.sshCommandTimeout";
+    /// Файлы root через `sudo` не открылись (#262): нет прав `sudo`, неверный
+    /// пароль или на сервере нет `sftp-server`.
+    pub const ROOT_SFTP_FAILED: &str = "errors.rootSftpFailed";
+    /// Правка в своём редакторе (#132): файл на сервере изменился, пока его
+    /// правили; отправить не вышло; соединение закрыто.
+    pub const EDIT_REMOTE_CHANGED: &str = "errors.editRemoteChanged";
+    pub const EDIT_UPLOAD_FAILED: &str = "errors.editUploadFailed";
+    pub const EDIT_SESSION_CLOSED: &str = "errors.editSessionClosed";
+    /// Перетаскивание файлов сервера наружу (#124).
+    pub const DRAG_NOTHING: &str = "errors.dragNothing";
+    pub const DRAG_NOT_A_FILE: &str = "errors.dragNotAFile";
+    pub const DRAG_TOO_LARGE: &str = "errors.dragTooLarge";
+    pub const DRAG_FAILED: &str = "errors.dragFailed";
+    pub const DRAG_NOT_READY: &str = "errors.dragNotReady";
+    pub const DRAG_RELEASED: &str = "errors.dragReleased";
+    pub const DRAG_START_FAILED: &str = "errors.dragStartFailed";
+    /// Для файлов root `sudo` просит пароль, а его не передали (ревью
+    /// 2026-12-04, R2). Интерфейс спрашивает пароль и повторяет вызов.
+    pub const ROOT_SFTP_PASSWORD_REQUIRED: &str = "errors.rootSftpPasswordRequired";
     pub const SSH_JUMP_LOOP: &str = "errors.sshJumpLoop";
     pub const SSH_JUMP_TOO_DEEP: &str = "errors.sshJumpTooDeep";
     pub const SSH_TUNNEL_FAILED: &str = "errors.sshTunnelFailed";
@@ -408,6 +427,8 @@ mod tests {
             codes::SSH_NO_KEY_PATH,
             codes::SSH_TOO_MANY_ROUNDS,
             codes::SSH_COMMAND_TIMEOUT,
+            codes::ROOT_SFTP_FAILED,
+            codes::ROOT_SFTP_PASSWORD_REQUIRED,
             codes::SSH_JUMP_LOOP,
             codes::SSH_JUMP_TOO_DEEP,
             codes::SSH_TUNNEL_FAILED,

@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useI18n } from "vue-i18n";
-import { ArrowRight, ArrowLeft } from "lucide-vue-next";
 import PageHeader from "../components/PageHeader.vue";
 import FilePane from "../components/FilePane.vue";
-import { useFilesStore } from "../stores/files";
+import { useFilesStore, type Side } from "../stores/files";
+import { useConflictsStore } from "../stores/conflicts";
+import { planTransfers } from "../lib/transferPlan";
+import { errorText } from "../lib/errors";
+import { ownDragOut } from "../lib/dragOut";
 import { useHostsStore } from "../stores/hosts";
 import { useTransfersStore } from "../stores/transfers";
 
@@ -24,42 +28,120 @@ watch(finished, (now, before) => {
   if (now > before) files.refreshBoth();
 });
 
-const toRight = computed(() => files.canTransfer("left"));
-const toLeft = computed(() => files.canTransfer("right"));
-/** Обе панели — этот компьютер: копировать здесь нечем, есть файловый менеджер. */
-const bothLocal = computed(
-  () => files.left.source?.kind === "local" && files.right.source?.kind === "local",
-);
+
+/* ---- Бросок файлов из файлового менеджера системы (#124) ---- */
+
+const leftPane = ref<InstanceType<typeof FilePane> | null>(null);
+const rightPane = ref<InstanceType<typeof FilePane> | null>(null);
+/** Серверная панель под курсором — подсвечиваем её как адресата. */
+const osDropSide = ref<Side | null>(null);
+let unlistenOsDrag: (() => void) | null = null;
+
+/**
+ * Принимает ли панель файлы из системы: только сервер с открытой папкой.
+ * Положить файл в папку этого компьютера — работа файлового менеджера.
+ */
+function acceptsOsDrop(side: Side): boolean {
+  const p = files.pane(side);
+  return p.source?.kind === "host" && !!p.sessionId && !!p.path && !p.connecting && !p.loading;
+}
+
+/**
+ * В какую серверную панель попал курсор. Координаты ОС — в физических
+ * пикселях. Скрытая страница (открыт терминал) имеет пустой прямоугольник и
+ * не принимает ничего: там бросок разбирает панель файлов терминала. Под
+ * открытым окном (просмотр, свойства, подтверждение) панель тоже не адресат.
+ */
+function osDropTarget(x: number, y: number): Side | null {
+  if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return null;
+  const dpr = window.devicePixelRatio || 1;
+  const cx = x / dpr;
+  const cy = y / dpr;
+  const zones: [Side, HTMLElement | null][] = [
+    ["left", leftPane.value?.getListElement() ?? null],
+    ["right", rightPane.value?.getListElement() ?? null],
+  ];
+  for (const [side, zone] of zones) {
+    if (!zone || !acceptsOsDrop(side)) continue;
+    const r = zone.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) return side;
+  }
+  return null;
+}
+
+/** Загрузить брошенное в открытую папку панели — через общую полосу передач. */
+async function uploadDropped(side: Side, paths: string[]) {
+  const p = files.pane(side);
+  const sessionId = p.sessionId;
+  const targetDir = p.path;
+  if (!sessionId) return;
+  // Файл это или папка, смотрит ядро: система отдаёт только пути.
+  const items = paths.map((path) => ({
+    path,
+    name: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
+    kind: "file",
+  }));
+  p.opError = null;
+  const plan = await planTransfers(
+    items,
+    p.entries.map((e) => e.name),
+    useConflictsStore().ask,
+  );
+  for (const { item, onConflict } of plan) {
+    // Одна неудача не должна отменять остальные записи пачки.
+    try {
+      await transfers.startTree(
+        { kind: "local" },
+        item.path,
+        false,
+        { kind: "remote", sessionId },
+        targetDir,
+        onConflict,
+      );
+    } catch (e) {
+      p.opError = errorText(e);
+    }
+  }
+}
+
+onMounted(async () => {
+  // Без этого API теряется только бросок из системы, остальной экран работает.
+  let webview;
+  try {
+    webview = getCurrentWebview();
+  } catch {
+    return;
+  }
+  const unlisten = await webview.onDragDropEvent((event) => {
+    const payload = event.payload;
+    // Своё перетаскивание наружу: отпущенное над панелью не заливаем обратно.
+    if (payload.type === "leave" || ownDragOut.value) {
+      osDropSide.value = null;
+      return;
+    }
+    const side = osDropTarget(payload.position.x, payload.position.y);
+    if (payload.type !== "drop") {
+      osDropSide.value = side;
+      return;
+    }
+    osDropSide.value = null;
+    if (side && payload.paths.length > 0) void uploadDropped(side, payload.paths);
+  });
+  unlistenOsDrag = unlisten;
+});
+onBeforeUnmount(() => {
+  unlistenOsDrag?.();
+  unlistenOsDrag = null;
+});
 </script>
 
 <template>
   <div class="h-full flex flex-col min-h-0 p-6" data-testid="sftp-page">
     <PageHeader :title="t('files.title')" :description="t('files.subtitle')" />
-    <div class="flex-1 min-h-0 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-3">
-      <FilePane side="left" />
-      <div class="flex flex-col items-center justify-center gap-2">
-        <button
-          type="button"
-          class="p-2 rounded-r8 bg-surface-alt hover:bg-surface-card text-on-surface disabled:opacity-40"
-          data-testid="files-copy-right"
-          :title="bothLocal ? t('files.sameKind') : t('files.copyRight')"
-          :disabled="!toRight"
-          @click="files.transfer('left')"
-        >
-          <ArrowRight :size="16" />
-        </button>
-        <button
-          type="button"
-          class="p-2 rounded-r8 bg-surface-alt hover:bg-surface-card text-on-surface disabled:opacity-40"
-          data-testid="files-copy-left"
-          :title="bothLocal ? t('files.sameKind') : t('files.copyLeft')"
-          :disabled="!toLeft"
-          @click="files.transfer('right')"
-        >
-          <ArrowLeft :size="16" />
-        </button>
-      </div>
-      <FilePane side="right" />
+    <div class="flex-1 min-h-0 grid grid-cols-2 gap-3">
+      <FilePane ref="leftPane" side="left" :os-drop-hover="osDropSide === 'left'" />
+      <FilePane ref="rightPane" side="right" :os-drop-hover="osDropSide === 'right'" />
     </div>
   </div>
 </template>

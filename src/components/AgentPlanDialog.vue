@@ -22,6 +22,7 @@ const goneReason = computed(() => {
 });
 const isGone = computed(() => goneReason.value !== undefined);
 const rejectButton = ref<HTMLButtonElement | null>(null);
+const dismissButton = ref<HTMLButtonElement | null>(null);
 const now = ref(Date.now());
 let unlisten: UnlistenFn | null = null;
 let clock: ReturnType<typeof setInterval> | null = null;
@@ -46,6 +47,15 @@ watch(
   { immediate: true },
 );
 
+// План перестал действовать, пока окно открыто: «Отклонить» под фокусом стала
+// неактивной, и с клавиатуры фокус остался бы ни на чём. Переносим его на
+// единственную кнопку, которая ещё что-то делает.
+watch(isGone, async (gone) => {
+  if (!gone) return;
+  await nextTick();
+  dismissButton.value?.focus();
+});
+
 /** Программа из таблицы запретов ядра → ключ перевода «что именно». */
 const NEVER_WHAT: Record<string, string> = {
   mkfs: "disk_format",
@@ -61,13 +71,11 @@ const NEVER_WHAT: Record<string, string> = {
 
 /**
  * Причина запрета на языке интерфейса. Ядро присылает код и аргумент, а
- * русский текст оставляет запасным — для кода, которого здесь ещё нет.
+ * готовый текст оставляет запасным — для кода, которого здесь ещё нет.
  */
 function blockedText(step: PendingPlan["steps"][number]): string {
   const arg = step.blockedArg ?? "";
   switch (step.blockedCode) {
-    case "protected_path":
-      return t("agentPlan.blockedWhy.protected_path", { path: arg });
     case "never": {
       const what = NEVER_WHAT[arg];
       return what
@@ -127,9 +135,21 @@ function rejectCurrent() {
           <div class="flex items-center gap-2 text-agent-text">
             <Bot :size="18" />
             <span class="text-[10px] font-mono font-bold tracking-wider">AGENT</span>
-            <span class="text-xs text-on-surface-muted">
-              {{ t("agentPlan.clientSelfReported", { client: plan.client, session: plan.session }) }}
-            </span>
+            <!-- Имя и сессию агент выбирает сам: каждое значение изолировано,
+                 чтобы буквы письма справа налево не переставили соседние слова. -->
+            <i18n-t
+              keypath="agentPlan.clientSelfReported"
+              tag="span"
+              scope="global"
+              class="text-xs text-on-surface-muted"
+              data-testid="agent-plan-caller"
+            >
+              <template #client>
+                <template v-if="plan.agent && plan.client"><bdi>{{ plan.agent }}</bdi> (<bdi>{{ plan.client }}</bdi>)</template>
+                <bdi v-else>{{ plan.agent || plan.client || t("agentPlan.clientUnknown") }}</bdi>
+              </template>
+              <template #session><bdi>{{ plan.session || "—" }}</bdi></template>
+            </i18n-t>
           </div>
           <span class="text-xs text-on-surface-muted shrink-0">{{ t("agentPlan.journal") }}</span>
         </div>
@@ -144,8 +164,11 @@ function rejectCurrent() {
           · {{ t("agentPlan.skippedCount", { count: plan.steps.filter((step) => step.kind === "skipped").length }) }}
         </p>
 
+        <!-- Пояснение агента — обычный текст на любом языке: направление по
+             содержимому, но изолированно, чтобы не переставить соседние надписи. -->
         <AlertDialogDescription
-          class="mt-3 text-body text-on-surface"
+          class="mt-3 text-body text-on-surface [unicode-bidi:isolate]"
+          dir="auto"
           data-testid="agent-plan-intent"
         >
           {{ plan.intent }}
@@ -180,8 +203,12 @@ function rejectCurrent() {
               </span>
               <div class="min-w-0 flex-1">
                 <div class="flex items-start justify-between gap-3">
+                  <!-- Команда читается в том порядке, в каком выполнится: буквы
+                       письма справа налево не должны переставлять соседние знаки. -->
                   <code
-                    class="font-mono text-mono whitespace-pre-wrap break-words"
+                    dir="ltr"
+                    data-testid="agent-plan-step-title"
+                    class="font-mono text-mono whitespace-pre-wrap break-words [unicode-bidi:bidi-override]"
                     :class="
                       step.kind === 'blocked'
                         ? 'text-danger-text line-through'
@@ -204,8 +231,23 @@ function rejectCurrent() {
                     {{ t(`agentPlan.kind.${step.kind}`) }}
                   </span>
                 </div>
-                <p v-if="step.blockedReason" class="mt-1 text-xs text-danger-text">
-                  {{ blockedText(step) }}
+                <!-- В причине бывает путь или кусок команды агента: текст изолирован,
+                     а сам путь всегда идёт слева направо. -->
+                <p
+                  v-if="step.blockedReason"
+                  dir="auto"
+                  class="mt-1 text-xs text-danger-text [unicode-bidi:isolate]"
+                  data-testid="agent-plan-blocked-reason"
+                >
+                  <i18n-t
+                    v-if="step.blockedCode === 'protected_path'"
+                    keypath="agentPlan.blockedWhy.protected_path"
+                    tag="span"
+                    scope="global"
+                  >
+                    <template #path><bdi dir="ltr">{{ step.blockedArg ?? "" }}</bdi></template>
+                  </i18n-t>
+                  <template v-else>{{ blockedText(step) }}</template>
                 </p>
                 <p v-if="step.kind === 'skipped'" class="mt-1 text-xs text-on-surface-muted">
                   {{ t("agentPlan.skippedReason") }}
@@ -219,7 +261,8 @@ function rejectCurrent() {
                     v-for="(line, lineIndex) in step.diff"
                     :key="lineIndex"
                     :class="lineClass(line.kind)"
-                    class="px-3 whitespace-pre-wrap break-words"
+                    dir="ltr"
+                    class="px-3 whitespace-pre-wrap break-words [unicode-bidi:bidi-override]"
                   >
                     {{ marker(line.kind) }} {{ line.text }}
                   </div>
@@ -261,6 +304,7 @@ function rejectCurrent() {
             </button>
             <button
               v-if="isGone"
+              ref="dismissButton"
               type="button"
               data-testid="agent-plan-dismiss"
               class="px-4 py-2 text-sm rounded-r8 border border-edge bg-surface-alt text-on-surface hover:bg-edge-subtle"

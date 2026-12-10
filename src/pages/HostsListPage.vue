@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   Plus,
@@ -13,8 +13,17 @@ import {
   Download,
   Clock,
   MoreHorizontal,
+  ShieldCheck,
 } from "lucide-vue-next";
+import {
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+  DropdownMenuPortal,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "radix-vue";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
+import { openTrustDialog } from "../lib/agentTrustUi";
 import SshImportModal from "../components/SshImportModal.vue";
 import GroupManageModal from "../components/GroupManageModal.vue";
 import HostFormPanel from "../components/HostFormPanel.vue";
@@ -34,6 +43,13 @@ const agentError = ref<string | null>(null);
 
 const hostToDelete = ref<Host | null>(null);
 const agentHost = ref<Host | null>(null);
+/** Команды с sudo, которые вернутся агенту вместе с доступом: по одной в строке. */
+const agentSudoCommands = computed(() =>
+  (agentHost.value?.agentSudoRead ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== ""),
+);
 const importModalOpen = ref(false);
 const groupManageOpen = ref(false);
 const searchQuery = ref("");
@@ -44,6 +60,25 @@ const logsPanelOpen = ref(false);
 const logsHostId = ref<number | null>(null);
 const logsHostName = ref("");
 const probeStates = ref<Record<number, Reachability>>({});
+
+/** Чьё меню «⋯» открыто. Одно на список: открытие второго закрывает первое. */
+/** Открывается и кнопкой «⋯», и правым щелчком по строке — меню одно и то же. */
+const menuHostId = ref<number | null>(null);
+function onMenuOpenChange(id: number, open: boolean) {
+  if (open) menuHostId.value = id;
+  else if (menuHostId.value === id) menuHostId.value = null;
+}
+/**
+ * Меню привязано к кнопке строки. Строка уехала при прокрутке — меню закрываем,
+ * иначе оно повиснет над чужой строкой.
+ */
+function closeMenuOnScroll(e: Event) {
+  if (menuHostId.value === null) return;
+  if (e.target instanceof Element && e.target.closest("[role=menu]")) return;
+  menuHostId.value = null;
+}
+onMounted(() => window.addEventListener("scroll", closeMenuOnScroll, true));
+onBeforeUnmount(() => window.removeEventListener("scroll", closeMenuOnScroll, true));
 
 onMounted(async () => {
   await Promise.all([store.ensureLoaded(), identitiesStore.ensureLoaded()]);
@@ -368,6 +403,7 @@ function onRowSpace(id: number, e: KeyboardEvent) {
               :title="t('hosts.rowHint')"
               class="h-14 border-b border-edge-subtle hover:bg-surface-alt focus:bg-surface-alt focus:outline-none focus-visible:ring-1 focus-visible:ring-accent cursor-pointer"
               @dblclick="onRowDblClick(h.id, $event)"
+              @contextmenu.prevent="menuHostId = h.id"
               @keydown.enter="onRowEnter(h.id, $event)"
               @keydown.space="onRowSpace(h.id, $event)"
             >
@@ -433,37 +469,62 @@ function onRowSpace(id: number, e: KeyboardEvent) {
                   >
                     <Pencil :size="16" />
                   </button>
-                  <details class="relative">
-                    <summary
-                      class="list-none inline-flex items-center justify-center w-8 h-8 rounded-r8 text-on-surface-muted hover:bg-surface-card hover:text-on-surface cursor-pointer"
-                      :title="t('palette.section.actions')"
-                      :aria-label="t('palette.section.actions')"
-                      data-testid="host-actions-menu"
-                    >
-                      <MoreHorizontal :size="17" />
-                    </summary>
-                    <div
-                      class="absolute right-0 z-10 mt-1 w-52 rounded-r8 border border-edge bg-surface-card shadow-e2 p-1"
-                    >
+                  <DropdownMenuRoot
+                    :open="menuHostId === h.id"
+                    :modal="false"
+                    @update:open="(v) => onMenuOpenChange(h.id, v)"
+                  >
+                    <DropdownMenuTrigger as-child>
                       <button
                         type="button"
-                        class="w-full flex items-center gap-2 px-3 py-2 rounded-r6 text-left text-xs text-on-surface-muted hover:bg-surface-alt hover:text-on-surface"
-                        @click="openLogs(h)"
+                        class="inline-flex items-center justify-center w-8 h-8 rounded-r8 text-on-surface-muted hover:bg-surface-card hover:text-on-surface data-[state=open]:bg-surface-card data-[state=open]:text-on-surface"
+                        :title="t('palette.section.actions')"
+                        :aria-label="t('palette.section.actions')"
+                        data-testid="host-actions-menu"
                       >
-                        <Clock :size="14" />
-                        {{ t("connectionLogs.title") }}
+                        <MoreHorizontal :size="17" />
                       </button>
-                      <button
-                        type="button"
-                        class="w-full flex items-center gap-2 px-3 py-2 rounded-r6 text-left text-xs text-danger-text hover:bg-danger-soft"
-                        :title="t('hosts.delete')"
-                        @click="deleteHost(h.id)"
+                    </DropdownMenuTrigger>
+                    <!-- Меню рисуется поверх окна, а не внутри таблицы: у нижних
+                         строк его обрезал край прокручиваемого списка. Места
+                         снизу нет — раскрывается вверх. -->
+                    <DropdownMenuPortal>
+                      <DropdownMenuContent
+                        align="end"
+                        :side-offset="4"
+                        :collision-padding="8"
+                        data-testid="host-actions-list"
+                        class="z-50 w-52 rounded-r8 border border-edge bg-surface-card shadow-e2 p-1 focus:outline-none"
                       >
-                        <Trash2 :size="14" />
-                        {{ t("hosts.delete") }}
-                      </button>
-                    </div>
-                  </details>
+                        <DropdownMenuItem
+                          data-testid="host-menu-logs"
+                          class="flex items-center gap-2 px-3 py-2 rounded-r6 text-xs text-on-surface-muted cursor-pointer outline-none data-[highlighted]:bg-surface-alt data-[highlighted]:text-on-surface"
+                          @select="openLogs(h)"
+                        >
+                          <Clock :size="14" />
+                          {{ t("connectionLogs.title") }}
+                        </DropdownMenuItem>
+                        <!-- «Доверие на время» (#305): только там, где агенту открыт доступ. -->
+                        <DropdownMenuItem
+                          v-if="h.agentAccess"
+                          data-testid="host-menu-trust"
+                          class="flex items-center gap-2 px-3 py-2 rounded-r6 text-xs text-on-surface-muted cursor-pointer outline-none data-[highlighted]:bg-surface-alt data-[highlighted]:text-on-surface"
+                          @select="openTrustDialog(h.id)"
+                        >
+                          <ShieldCheck :size="14" />
+                          {{ t("trust.start") }}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          data-testid="host-menu-delete"
+                          class="flex items-center gap-2 px-3 py-2 rounded-r6 text-xs text-danger-text cursor-pointer outline-none data-[highlighted]:bg-danger-soft"
+                          @select="deleteHost(h.id)"
+                        >
+                          <Trash2 :size="14" />
+                          {{ t("hosts.delete") }}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenuPortal>
+                  </DropdownMenuRoot>
                 </div>
               </td>
             </tr>
@@ -489,7 +550,7 @@ function onRowSpace(id: number, e: KeyboardEvent) {
     <ConfirmDialog
       :open="agentHost !== null"
       :title="t('hosts.agentConfirmTitle', { name: agentHost?.name ?? '' })"
-      :description="t('hosts.form.agentAccessWarning')"
+      :description="t('hosts.agentCanTitle')"
       :confirm-label="t('hosts.agentEnable')"
       :cancel-label="t('form.cancel')"
       @update:open="
@@ -499,7 +560,30 @@ function onRowSpace(id: number, e: KeyboardEvent) {
       "
       @confirm="confirmAgentAccess"
       @cancel="agentHost = null"
-    />
+    >
+      <!-- #242: что именно получает агент — перечнем, а не одной фразой. -->
+      <div data-testid="host-agent-confirm-details">
+        <ul class="list-disc pl-5 space-y-1">
+          <li>{{ t("hosts.agentCanRead") }}</li>
+          <!-- Включение из таблицы возвращает и сохранённый список sudo: его
+               надо показать целиком, иначе он вернётся молча. -->
+          <li v-if="agentSudoCommands.length > 0" data-testid="host-agent-confirm-sudo">
+            {{ t("hosts.agentCanSudo") }}
+            <code
+              v-for="(cmd, i) in agentSudoCommands"
+              :key="i"
+              dir="ltr"
+              class="block mt-0.5 font-mono text-xs text-on-surface whitespace-pre-wrap break-all"
+              >{{ cmd }}</code
+            >
+          </li>
+          <li>{{ t("hosts.agentCanPlan") }}</li>
+        </ul>
+        <p class="mt-3 text-xs text-warning-text">{{ t("hosts.agentConfirmShare") }}</p>
+        <p class="mt-1 text-xs text-warning-text">{{ t("hosts.agentConfirmCaution") }}</p>
+        <p class="mt-2 text-xs">{{ t("hosts.agentConfirmOff") }}</p>
+      </div>
+    </ConfirmDialog>
 
     <ConfirmDialog
       :open="hostToDelete !== null"

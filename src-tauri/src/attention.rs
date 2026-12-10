@@ -26,6 +26,18 @@ const MIN_GAP: Duration = Duration::from_secs(60);
 /// Текст уведомления. Константа намеренно: подставлять в неё нечего.
 pub const NOTIFICATION_TITLE: &str = "Darwaza";
 pub const NOTIFICATION_BODY: &str = "Darwaza ждёт вашего решения";
+/// Агент заменил файл программы. Текст постоянный, как и выше: подставлять в
+/// уведомление нечего, подробности — в окне и в журнале.
+pub const REPLACED_BODY: &str = "Агент заменил программу Darwaza. Новая сборка начнёт работать после перезапуска";
+
+/// Системное уведомление о замене сборки агентом. Без ограничения частоты и
+/// без настройки «уведомлять о решениях» (`enabled`): это сигнал безопасности,
+/// и его не должна гасить настройка, которой человек отключил напоминания о
+/// планах.
+pub async fn binary_replaced(app: &AppHandle) {
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, REPLACED_BODY)).await;
+}
 
 /// Ограничитель частоты. Отдельный тип, чтобы проверять без часов и окна.
 #[derive(Default)]
@@ -71,7 +83,15 @@ pub async fn needs_decision(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if window.is_focused().unwrap_or(false) {
+    // Для разбора жалоб «план не показался»: в каком состоянии было окно.
+    let focused = window.is_focused().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    let visible = window.is_visible().unwrap_or(true);
+    tracing::info!(
+        target: "attention",
+        "план ждёт решения: окно в фокусе={focused}, свёрнуто={minimized}, видимо={visible}"
+    );
+    if focused {
         return;
     }
     // Без состояния настройку не прочитать, а значит и не проверить: молчим.
@@ -81,6 +101,13 @@ pub async fn needs_decision(app: &AppHandle) {
     if !enabled(&state.db).await {
         return;
     }
+    // Свёрнутое или скрытое окно подсветка не спасает (на Wayland это лишь
+    // подсказка панели): план ждёт решения пять минут, а человек его не видит.
+    // Показываем окно, но фокус не забираем.
+    if minimized || !visible {
+        let _ = window.unminimize();
+        let _ = window.show();
+    }
     // Подсветка не ограничена по частоте сознательно: она не звучит, снимается
     // при фокусе и не копится. Троттлинг — только у уведомления.
     if let Err(e) = window.request_user_attention(Some(UserAttentionType::Critical)) {
@@ -89,7 +116,11 @@ pub async fn needs_decision(app: &AppHandle) {
     if !THROTTLE.get_or_init(Throttle::default).allow(Instant::now()) {
         return;
     }
-    show(app, NOTIFICATION_TITLE, NOTIFICATION_BODY);
+    // Вызов D-Bus блокирующий: его место в потоке для блокирующих задач, а не
+    // в рабочем потоке исполнителя, который он мог бы занять надолго.
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, NOTIFICATION_BODY))
+        .await;
 }
 
 /// Единственное место, где уведомление уходит в систему. Тексты — `&'static
@@ -99,6 +130,13 @@ fn show(app: &AppHandle, title: &'static str, body: &'static str) {
     {
         let _ = app;
         linux::show(title, body);
+    }
+    // macOS: системный центр уведомлений, если запущены из .app. Иначе
+    // (`pnpm tauri dev`) — плагин, как раньше: так хоть что-то видно.
+    #[cfg(target_os = "macos")]
+    if mac::available(app) {
+        mac::show(app, title, body);
+        return;
     }
     #[cfg(not(target_os = "linux"))]
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
@@ -113,6 +151,230 @@ pub fn clear(app: &AppHandle) {
     }
     #[cfg(target_os = "linux")]
     linux::clear();
+    #[cfg(target_os = "macos")]
+    mac::clear();
+}
+
+/// Почему системный центр уведомлений macOS здесь недоступен; `None` — доступен.
+///
+/// `UNUserNotificationCenter` работает только у процесса внутри `.app` с
+/// идентификатором: у голого исполняемого файла (`pnpm tauri dev`, `cargo run`)
+/// он бросает NSInternalInconsistencyException и роняет приложение. Поэтому
+/// проверяем заранее. Чистая функция — проверяется тестом на любой ОС.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_bundle_problem(bundle_path: &str, bundle_id: Option<&str>) -> Option<String> {
+    let in_app = std::path::Path::new(bundle_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if !in_app {
+        return Some(format!("запуск не из .app ({bundle_path})"));
+    }
+    match bundle_id {
+        Some(id) if !id.is_empty() => None,
+        _ => Some(format!("у {bundle_path} нет CFBundleIdentifier")),
+    }
+}
+
+/// macOS: системный центр уведомлений (UNUserNotificationCenter).
+///
+/// Плагин уведомлений здесь не годится: он идёт через notify-rust и
+/// NSUserNotification — API, снятый с поддержки с macOS 11; разрешения не
+/// спрашивает (на вопрос всегда отвечает «разрешено»), о клике не сообщает,
+/// а в разработке выдаёт себя за Terminal.
+///
+/// Разрешение спрашивается при первом уведомлении, а не при запуске: человек,
+/// не включавший доступ агенту, вопроса не увидит вовсе. Повторный запрос
+/// macOS не показывает — он сразу возвращает прежний ответ, поэтому
+/// спрашиваем перед каждым уведомлением. Отказ пишем в журнал: подсветка
+/// значка в Dock при этом остаётся.
+///
+/// Уведомление показывается от имени идентификатора пакета (`identifier` в
+/// tauri.conf.json → CFBundleIdentifier в Info.plist); расхождение тоже в журнал.
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Once, OnceLock};
+
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+    use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+        UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+    use tauri::{AppHandle, Manager};
+
+    /// Один идентификатор на все: новое уведомление заменяет прежнее, а не
+    /// копится стопкой в Центре уведомлений (как и на Linux).
+    const REQUEST_ID: &str = "decision";
+
+    /// Было ли показано уведомление, которое стоит убрать при фокусе.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    static DELEGATE: Once = Once::new();
+
+    define_class!(
+        // SAFETY: NSObject не требует ничего от подклассов; Drop не реализован.
+        #[unsafe(super(NSObject))]
+        #[ivars = AppHandle]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Delegate {
+            /// Показывать и тогда, когда приложение активно, но окно не в фокусе
+            /// (без этого macOS молча прячет уведомление активного приложения).
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                // Alert — для macOS 10.15, где Banner и List ещё нет.
+                #[allow(deprecated)]
+                let options = UNNotificationPresentationOptions::Alert
+                    | UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound;
+                handler.call((options,));
+            }
+
+            /// Щелчок по уведомлению: развернуть и поднять окно.
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _response: &UNNotificationResponse,
+                handler: &DynBlock<dyn Fn()>,
+            ) {
+                focus_main_window(self.ivars());
+                handler.call(());
+            }
+        }
+    );
+
+    impl Delegate {
+        fn new(app: AppHandle) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(app);
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Методы делегата приходят не обязательно в главном потоке, а окно
+    /// трогают только из него.
+    fn focus_main_window(app: &AppHandle) {
+        let handle = app.clone();
+        let res = app.run_on_main_thread(move || {
+            let Some(window) = handle.get_webview_window("main") else {
+                return;
+            };
+            let raised = window
+                .unminimize()
+                .and_then(|_| window.show())
+                .and_then(|_| window.set_focus());
+            if let Err(e) = raised {
+                tracing::warn!(target: "attention", "macOS: окно не поднялось по щелчку: {e}");
+            }
+        });
+        if let Err(e) = res {
+            tracing::warn!(target: "attention", "macOS: щелчок по уведомлению не дошёл до окна: {e}");
+        }
+    }
+
+    /// Можно ли звать системный центр (см. `mac_bundle_problem`). Считается
+    /// один раз: пакет за время работы не меняется.
+    pub fn available(app: &AppHandle) -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let bundle = NSBundle::mainBundle();
+            let path = bundle.bundlePath().to_string();
+            let id = bundle.bundleIdentifier().map(|s| s.to_string());
+            if let Some(why) = super::mac_bundle_problem(&path, id.as_deref()) {
+                tracing::warn!(
+                    target: "attention",
+                    "macOS: {why} — системный центр уведомлений недоступен, уведомление пойдёт через плагин"
+                );
+                return false;
+            }
+            let expected = &app.config().identifier;
+            if id.as_deref() != Some(expected.as_str()) {
+                tracing::warn!(
+                    target: "attention",
+                    "macOS: идентификатор пакета {id:?} не совпадает с tauri.conf.json ({expected}): уведомления и разрешение на них привяжутся к нему"
+                );
+            }
+            true
+        })
+    }
+
+    /// Центр держит делегата слабой ссылкой, поэтому держим его сами — до
+    /// конца процесса. Ставится один раз, при первом уведомлении.
+    fn install_delegate(app: &AppHandle) {
+        DELEGATE.call_once(|| {
+            let delegate = Delegate::new(app.clone());
+            UNUserNotificationCenter::currentNotificationCenter()
+                .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            std::mem::forget(delegate);
+        });
+    }
+
+    fn describe(error: &NSError) -> String {
+        format!("{} (код {})", error.localizedDescription(), error.code())
+    }
+
+    pub fn show(app: &AppHandle, title: &'static str, body: &'static str) {
+        install_delegate(app);
+        let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+        let handler = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            // SAFETY: указатель от системы — либо NULL, либо живой NSError на
+            // время вызова.
+            if let Some(e) = unsafe { error.as_ref() } {
+                tracing::warn!(target: "attention", "macOS: запрос разрешения на уведомления не удался: {}", describe(e));
+            }
+            if !granted.as_bool() {
+                tracing::warn!(
+                    target: "attention",
+                    "macOS: уведомления Darwaza запрещены (Системные настройки → Уведомления); остаётся сигнал в Dock"
+                );
+                return;
+            }
+            post(title, body);
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(options, &handler);
+    }
+
+    fn post(title: &str, body: &str) {
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        content.setBody(&NSString::from_str(body));
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &NSString::from_str(REQUEST_ID),
+            &content,
+            None,
+        );
+        let done = RcBlock::new(|error: *mut NSError| {
+            // SAFETY: как выше — NULL или живой NSError.
+            match unsafe { error.as_ref() } {
+                Some(e) => tracing::warn!(target: "attention", "macOS: уведомление не показалось: {}", describe(e)),
+                None => SHOWN.store(true, Ordering::Relaxed),
+            }
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .addNotificationRequest_withCompletionHandler(&request, Some(&done));
+    }
+
+    /// Окно в фокусе: убрать висящее уведомление из Центра уведомлений.
+    /// Центр не трогаем, если ничего не показывали: вне .app он роняет процесс.
+    pub fn clear() {
+        if SHOWN.swap(false, Ordering::Relaxed) {
+            UNUserNotificationCenter::currentNotificationCenter().removeAllDeliveredNotifications();
+        }
+    }
 }
 
 /// Linux (KDE Plasma, Wayland): то, чего не умеют окно GTK и плагин уведомлений.
@@ -246,6 +508,17 @@ mod tests {
         assert!(matches!(hints.get("desktop-entry"), Some(Value::Str(s)) if s.as_str() == "darwaza"));
         // Только эти подсказки: ни хоста, ни команды в уведомление не попадает.
         assert_eq!(hints.len(), 2);
+    }
+
+    #[test]
+    fn mac_system_center_only_inside_an_app_bundle_with_an_identifier() {
+        // Собранное приложение: центр уведомлений доступен.
+        assert_eq!(mac_bundle_problem("/Applications/Darwaza.app", Some("dev.darwaza.app")), None);
+        // `pnpm tauri dev`: голый файл в target — центр уронил бы процесс.
+        assert!(mac_bundle_problem("/Users/u/darwaza/src-tauri/target/debug", Some("dev.darwaza.app")).is_some());
+        // Пакет без идентификатора: системе не к чему привязать разрешение.
+        assert!(mac_bundle_problem("/Applications/Darwaza.app", None).is_some());
+        assert!(mac_bundle_problem("/Applications/Darwaza.app", Some("")).is_some());
     }
 
     #[test]

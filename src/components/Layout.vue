@@ -13,9 +13,12 @@ import MasterUnlockGate from "./MasterUnlockGate.vue";
 import StartupFailureGate from "./StartupFailureGate.vue";
 import OnboardingGate from "./OnboardingGate.vue";
 import AgentPlanDialog from "./AgentPlanDialog.vue";
+import AgentTrustBar from "./AgentTrustBar.vue";
+import AgentReplacedBar from "./AgentReplacedBar.vue";
 import PlanResultDialog from "./PlanResultDialog.vue";
 import AuthPromptDialog from "./AuthPromptDialog.vue";
 import TransfersBar from "./TransfersBar.vue";
+import FileEditsBar from "./FileEditsBar.vue";
 import { useSessionsStore } from "../stores/sessions";
 import { useSftpStore } from "../stores/sftp";
 import { useLayoutStore, type Divider } from "../stores/layout";
@@ -221,6 +224,10 @@ const sftpVisible = computed(
     <Sidebar />
     <div class="flex-1 flex flex-col min-w-0">
       <TabsBar />
+      <!-- «Доверие на время» для агента (#305) -->
+      <AgentTrustBar />
+      <!-- Агент заменил сборку самой Darwaza: сказано сразу и при следующем запуске. -->
+      <AgentReplacedBar />
       <main class="flex-1 overflow-hidden bg-canvas flex min-h-0">
         <div
           ref="stage"
@@ -294,6 +301,8 @@ const sftpVisible = computed(
         </div>
       </main>
 
+      <!-- Правки файлов сервера в своём редакторе (#271) -->
+      <FileEditsBar />
       <!-- Передачи файлов (#124): снизу, чтобы не перекрывать работу -->
       <TransfersBar />
     </div>

@@ -71,6 +71,15 @@ test.describe("S14 — Port forwarding", () => {
     await expect(page.getByTestId("forward-network-warning")).toBeHidden();
     await page.getByTestId("forward-local-host").fill("0.0.0.0");
     await expect(page.getByTestId("forward-network-warning")).toBeVisible();
+    // #246: адреса самого компьютера порт для сети не открывают — предупреждения нет.
+    for (const local of ["localhost", "::1", "127.0.0.53", ""]) {
+      await page.getByTestId("forward-local-host").fill(local);
+      await expect(page.getByTestId("forward-network-warning")).toBeHidden();
+    }
+    for (const network of ["192.168.1.5", "::", "127.0.0.1.evil.example", "127.0.0.999"]) {
+      await page.getByTestId("forward-local-host").fill(network);
+      await expect(page.getByTestId("forward-network-warning")).toBeVisible();
+    }
     await page.getByTestId("forward-local-host").fill("127.0.0.1");
     await expect(page.getByTestId("forward-network-warning")).toBeHidden();
 

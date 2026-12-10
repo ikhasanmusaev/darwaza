@@ -5,6 +5,9 @@
 //! задаче. Это нужно перетаскиванию: жест заканчивается мгновенно, а файл
 //! качается дальше и виден в панели передач.
 
+use crate::transfers::resume::{
+    decide, move_into_place, open_part, part_paths, parts_dir, PartMeta, Resume,
+};
 use crate::transfers::{should_emit, TransferKind, TransferProgress, TransferStatus};
 use crate::AppState;
 use std::path::{Path, PathBuf};
@@ -166,12 +169,37 @@ pub async fn transfer_download(
     let name = file_name_of(&remote_path);
     let local_path = unique_path_in(Path::new(&dir), &name);
 
-    // Размер нужен для прогресса; если сервер его не отдал — покажем без процентов.
-    let total = sftp
-        .metadata(remote_path.clone())
-        .await
-        .ok()
-        .and_then(|m| m.size);
+    // Размер нужен для прогресса и докачки; если сервер его не отдал — покажем
+    // без процентов, а докачки не будет.
+    let remote_meta = sftp.metadata(remote_path.clone()).await.ok();
+    let total = remote_meta.as_ref().and_then(|m| m.size);
+
+    // Докачка (#264): недокачанный файл от прошлой попытки, если файл на
+    // сервере с тех пор не менялся. Лежит в закрытом каталоге приложения, а
+    // не в папке загрузок (ревью 2026-12-04, D1). Без хоста (сессия уже
+    // закрылась) — ключ по сессии: докачка тогда только в её пределах.
+    let host = match state.ssh.host_of(session_id).await {
+        Some(host_id) => format!("host:{host_id}"),
+        None => format!("session:{session_id}"),
+    };
+    let (part_path, meta_path) = part_paths(&parts_dir()?, &host, &remote_path);
+    let current = total.map(|size| PartMeta {
+        host: host.clone(),
+        remote_path: remote_path.clone(),
+        size,
+        mtime: remote_meta.as_ref().and_then(|m| m.mtime),
+    });
+    let resume = match &current {
+        Some(current) => {
+            let saved = tokio::fs::read_to_string(&meta_path)
+                .await
+                .ok()
+                .and_then(|t| PartMeta::from_text(&t));
+            let part_len = tokio::fs::metadata(&part_path).await.ok().map(|m| m.len());
+            decide(saved.as_ref(), current, part_len)
+        }
+        None => Resume::Fresh,
+    };
 
     let id = Uuid::new_v4();
     let cancel = state.transfers.register(id).await;
@@ -183,7 +211,13 @@ pub async fn transfer_download(
             id,
             &sftp,
             &remote_path,
-            &local_path,
+            DownloadTarget {
+                final_path: &local_path,
+                part_path: &part_path,
+                meta_path: &meta_path,
+                meta: current.as_ref(),
+                resume,
+            },
             total,
             &name,
             cancel,
@@ -193,16 +227,11 @@ pub async fn transfer_download(
 
         match result {
             Ok(true) => info!(target: "transfers", "скачано: {}", local_path.display()),
-            Ok(false) => {
-                // Отменённая передача оставляет обрезанный файл — он выглядит
-                // целым и этим опасен, поэтому удаляем.
-                let _ = tokio::fs::remove_file(&local_path).await;
-                info!(target: "transfers", "скачивание отменено: {remote_path}");
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&local_path).await;
-                warn!(target: "transfers", "скачивание не удалось: {e}");
-            }
+            // Отменённая и оборванная передачи оставляют недокачанный файл
+            // `.darwaza-part`: он не выглядит целым (имя другое), а повтор
+            // продолжит с него.
+            Ok(false) => info!(target: "transfers", "скачивание отменено: {remote_path}"),
+            Err(e) => warn!(target: "transfers", "скачивание не удалось: {e}"),
         }
     });
 
@@ -215,12 +244,17 @@ async fn run_download(
     id: Uuid,
     sftp: &Arc<russh_sftp::client::SftpSession>,
     remote_path: &str,
-    local_path: &Path,
+    target: DownloadTarget<'_>,
     total: Option<u64>,
     name: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<bool, String> {
+    let local_path = target.final_path;
     let local_display = local_path.to_string_lossy().to_string();
+    let resume_from = match target.resume {
+        Resume::From(offset) => offset,
+        Resume::Fresh => 0,
+    };
     emit(
         app,
         id,
@@ -233,7 +267,7 @@ async fn run_download(
         Some(local_display.clone()),
     );
 
-    let mut remote = match sftp.open(remote_path.to_string()).await {
+    let mut remote = match crate::sftp::fast_read::open_from(sftp, remote_path, resume_from).await {
         Ok(f) => f,
         Err(e) => {
             let msg = map_err(e);
@@ -251,7 +285,16 @@ async fn run_download(
             return Err(msg);
         }
     };
-    let mut local = match tokio::fs::File::create(local_path).await {
+    if resume_from == 0 {
+        // С нуля: описание — до первого байта, чтобы оборванная попытка могла
+        // докачаться. Без размера описания нет, и прежнее убираем.
+        let _ = match target.meta {
+            Some(meta) => tokio::fs::write(target.meta_path, meta.to_text()).await,
+            None => tokio::fs::remove_file(target.meta_path).await,
+        };
+    }
+    let opened = open_part(target.part_path, resume_from).await;
+    let mut local = match opened {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("не удалось создать '{local_display}': {e}");
@@ -271,7 +314,7 @@ async fn run_download(
     };
 
     let mut buf = vec![0u8; TRANSFER_CHUNK];
-    let mut transferred: u64 = 0;
+    let mut transferred: u64 = resume_from;
     let mut last = Instant::now();
 
     loop {
@@ -360,6 +403,35 @@ async fn run_download(
         return Err(msg);
     }
 
+    // Готово: недокачанный файл становится целым. Имя выбираем сейчас, а не в
+    // начале: за время скачивания рядом мог появиться файл с таким же именем.
+    let final_path = if target.final_path.exists() {
+        unique_path_in(
+            target.final_path.parent().unwrap_or(Path::new(".")),
+            &name_of(target.final_path),
+        )
+    } else {
+        target.final_path.to_path_buf()
+    };
+    drop(local);
+    if let Err(e) = move_into_place(target.part_path, &final_path).await {
+        let msg = format!("не удалось поставить файл на место '{}': {e}", final_path.display());
+        emit(
+            app,
+            id,
+            TransferKind::Download,
+            name,
+            transferred,
+            total,
+            TransferStatus::Failed,
+            Some(msg.clone()),
+            None,
+        );
+        return Err(msg);
+    }
+    let _ = tokio::fs::remove_file(target.meta_path).await;
+    crate::download_mark::mark_downloaded(&final_path);
+
     emit(
         app,
         id,
@@ -369,9 +441,25 @@ async fn run_download(
         Some(transferred),
         TransferStatus::Done,
         None,
-        Some(local_display),
+        Some(final_path.to_string_lossy().to_string()),
     );
     Ok(true)
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Куда и как пишет скачивание: итоговый файл, недокачанный и его описание.
+struct DownloadTarget<'a> {
+    final_path: &'a Path,
+    part_path: &'a Path,
+    meta_path: &'a Path,
+    /// Описание файла на сервере; `None` — размера нет, докачки не будет.
+    meta: Option<&'a PartMeta>,
+    resume: Resume,
 }
 
 /// Загрузить файл на сервер в фоне.
@@ -767,6 +855,70 @@ pub async fn transfer_tree(
     });
 
     Ok(id)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Удаление папки с содержимым (#127)
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Итог удаления папки с содержимым.
+///
+/// Остановка на ошибке — не `Err`, а отчёт: окну нужны и путь, на котором
+/// остановились, и сколько уже удалено, а наружу из команды уходит только код.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveReport {
+    /// `DONE`, `CANCELLED` или `FAILED`.
+    pub status: TransferStatus,
+    /// Сколько записей удалено (файлы, ссылки, папки).
+    pub removed: usize,
+    /// Запись, которую удалить не удалось.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_path: Option<String>,
+    /// Код ошибки; причина — в журнале (#177).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Удалить дерево, зарегистрировав его как операцию с отменой: остановить
+/// можно тем же `transfer_cancel(op_id)`, что и передачу.
+pub(crate) async fn remove_tree_with_cancel(
+    state: &AppState,
+    fs: &dyn crate::transfers::tree::TreeFs,
+    path: &str,
+    op_id: Uuid,
+) -> RemoveReport {
+    use crate::transfers::tree::{remove_tree, RemoveOutcome};
+    let cancel = state.transfers.register(op_id).await;
+    let result = remove_tree(fs, path, &cancel).await;
+    state.transfers.finish(op_id).await;
+    match result {
+        Ok(RemoveOutcome::Done { removed }) => {
+            info!(target: "transfers", "удалено {removed} записей: {path}");
+            RemoveReport { status: TransferStatus::Done, removed, failed_path: None, error: None }
+        }
+        Ok(RemoveOutcome::Cancelled { removed }) => {
+            info!(target: "transfers", "удаление {path} остановлено, удалено {removed}");
+            RemoveReport { status: TransferStatus::Cancelled, removed, failed_path: None, error: None }
+        }
+        Err(e) => {
+            let code = crate::errors::opaque(
+                "remove_tree",
+                format!("{}: {} (удалено до этого: {})", e.path, e.message, e.removed),
+            );
+            RemoveReport {
+                status: TransferStatus::Failed,
+                removed: e.removed,
+                failed_path: Some(e.path),
+                error: Some(code),
+            }
+        }
+    }
+}
+
+/// Ошибка подсчёта: путь и причина — в журнал, наружу код.
+pub(crate) fn tree_stat_err(e: crate::transfers::tree::TreeError) -> String {
+    crate::errors::opaque("tree_stat", format!("{}: {}", e.path, e.message))
 }
 
 #[cfg(test)]

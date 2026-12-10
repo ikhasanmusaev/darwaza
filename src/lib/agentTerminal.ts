@@ -40,6 +40,12 @@ async function waitConnected(sessionId: string): Promise<boolean> {
   return false;
 }
 
+/** Управляющие знаки C0, DEL и C1: любой из них, попав в терминал, уже не буква, а команда оболочке. */
+export function hasControlChars(text: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f-\u009f]/.test(text);
+}
+
 export function subscribeAgentTerminal(): Promise<UnlistenFn> {
   return listen<TerminalRequest>(TERMINAL_EVENT, async (event) => {
     const { hostId, host, command } = event.payload;
@@ -62,11 +68,13 @@ export function subscribeAgentTerminal(): Promise<UnlistenFn> {
     if (!command) return;
     if (!(await waitConnected(sessionId))) return;
 
-    // Без перевода строки — в этом весь смысл: команда набрана, решение за
-    // человеком. Backend отдельно отвергает команды с переводом строки, так
-    // что сюда он дойти не может, но полагаться на это нельзя: между ними
-    // событие, а не вызов функции.
-    const typed = command.replace(/[\r\n]/g, " ");
-    await sessions.send(sessionId, new TextEncoder().encode(typed)).catch(() => undefined);
+    // Без перевода строки и вообще без управляющих символов — в этом весь
+    // смысл: команда набрана, решение за человеком. Ctrl-O в bash исполняет
+    // набранное, Tab запускает дополнение. Backend отвергает такие команды,
+    // так что сюда они дойти не могут, но полагаться на это нельзя: между
+    // ними событие, а не вызов функции. Строку с такими знаками не набираем
+    // вовсе: «почистить» её значило бы набрать не то, что показали агенту.
+    if (hasControlChars(command)) return;
+    await sessions.send(sessionId, new TextEncoder().encode(command)).catch(() => undefined);
   });
 }

@@ -3,6 +3,33 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 /// Команды, которые UI шлёт активной сессии (через mpsc).
+/// Пароль `sudo` на пути от интерфейса к каналу.
+///
+/// Свой тип, а не `String`: `SessionCmd` выводит `Debug`, и пароль, попавший в
+/// журнал по неосторожности, остался бы там навсегда. Здесь `Debug` молчит, а
+/// память затирается, когда пароль больше не нужен.
+pub struct SudoPassword(zeroize::Zeroizing<String>);
+
+impl SudoPassword {
+    pub fn new(password: String) -> Self {
+        SudoPassword(zeroize::Zeroizing::new(password))
+    }
+
+    /// Строка для stdin `sudo -S`: пароль и перевод строки.
+    pub fn stdin_line(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        let mut line = Vec::with_capacity(self.0.len() + 1);
+        line.extend_from_slice(self.0.as_bytes());
+        line.push(b'\n');
+        zeroize::Zeroizing::new(line)
+    }
+}
+
+impl std::fmt::Debug for SudoPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SudoPassword(***)")
+    }
+}
+
 #[derive(Debug)]
 pub enum SessionCmd {
     /// Послать данные в stdin SSH-канала.
@@ -19,6 +46,18 @@ pub enum SessionCmd {
     /// дальнейшие операции происходят уже вне цикла терминала, чтобы не
     /// блокировать ввод-вывод шелла.
     OpenSftp {
+        responder: oneshot::Sender<Result<russh::Channel<russh::client::Msg>, String>>,
+    },
+    /// Открыть канал, в котором от имени root работает `sftp-server` (#262).
+    ///
+    /// Всё, что умеет обычный SFTP (список, передачи, правка), после этого
+    /// работает с правами root: другого пути дать SFTP файлы root нет, сам
+    /// `sftp` под `sudo` не запустить. `password` — пароль `sudo`, если
+    /// `NOPASSWD` нет; он уходит в stdin канала одной строкой и нигде не
+    /// сохраняется.
+    OpenRootSftp {
+        command: String,
+        password: Option<SudoPassword>,
         responder: oneshot::Sender<Result<russh::Channel<russh::client::Msg>, String>>,
     },
     /// Выполнить одну команду и вернуть результат (#200, доступ агента).
@@ -165,5 +204,18 @@ impl ExecLimit {
         match self {
             ExecLimit::Fail(d) | ExecLimit::Collect(d) => *d,
         }
+    }
+}
+
+#[cfg(test)]
+mod sudo_password_tests {
+    use super::*;
+
+    /// Пароль не должен попасть в журнал через `Debug` команды сессии.
+    #[test]
+    fn the_sudo_password_never_shows_up_in_debug_output() {
+        let secret = SudoPassword::new("hunter2-секрет".to_string());
+        assert!(!format!("{secret:?}").contains("hunter2"));
+        assert_eq!(&secret.stdin_line()[..], "hunter2-секрет\n".as_bytes());
     }
 }

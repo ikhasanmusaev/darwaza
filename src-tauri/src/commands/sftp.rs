@@ -45,7 +45,7 @@ pub(crate) async fn sftp_for(
         .await
         .map_err(|_| format!("session {session_id} closed while opening sftp"))??;
 
-    let sftp = SftpSession::new(channel.into_stream())
+    let sftp = SftpSession::new_with_config(channel.into_stream(), crate::sftp::session_config())
         .await
         .map_err(|e| format!("sftp handshake failed: {e}"))?;
     info!(target: "sftp", "session {session_id}: sftp subsystem ready");
@@ -68,7 +68,12 @@ pub async fn sftp_list(
     path: String,
 ) -> Result<Vec<SftpEntry>, String> {
     let sftp = sftp_for(&state, session_id).await?;
-    let dir = sftp.read_dir(path.clone()).await.map_err(map_err)?;
+    // Имена читаются раз за соединение и одновременно со списком.
+    let (dir, names) = tokio::join!(
+        sftp.read_dir(path.clone()),
+        state.owner_names.get(session_id, &sftp)
+    );
+    let dir = dir.map_err(map_err)?;
 
     let mut entries: Vec<SftpEntry> = dir
         .into_iter()
@@ -87,6 +92,8 @@ pub async fn sftp_list(
                 size: meta.size.unwrap_or(0),
                 modified: meta.mtime.map(|t| t as i64),
                 permissions: meta.permissions,
+                owner: meta.user.clone().or_else(|| names.owner(meta.uid)),
+                group: meta.group.clone().or_else(|| names.group(meta.gid)),
             })
         })
         .collect();
@@ -111,11 +118,8 @@ pub async fn sftp_mkdir(
     sftp.create_dir(path).await.map_err(map_err)
 }
 
-/// Удалить файл или директорию.
-///
-/// Директория должна быть пустой — рекурсивного удаления намеренно нет:
-/// снести чужое дерево одним кликом слишком легко, а подтверждения на каждый
-/// уровень у нас нет.
+/// Удалить файл или **пустую** директорию. Папку с содержимым удаляет
+/// `sftp_remove_tree` — после подтверждения с числом файлов (#127).
 #[tauri::command]
 pub async fn sftp_remove(
     state: State<'_, AppState>,
@@ -131,6 +135,50 @@ pub async fn sftp_remove(
     }
 }
 
+/// Корень сервера удалять не даём ни при каких условиях.
+fn refuse_remote_root(path: &str) -> Result<(), String> {
+    if path.trim().trim_end_matches('/').is_empty() {
+        return Err(crate::errors::invalid(
+            "sftp_remove_tree",
+            "корень удалять нельзя",
+            crate::errors::codes::UNEXPECTED,
+        ));
+    }
+    Ok(())
+}
+
+/// Что внутри папки на сервере: файлов, папок, байт — для подтверждения (#127).
+/// Внутрь ссылок не заходит.
+#[tauri::command]
+pub async fn sftp_tree_stat(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+) -> Result<crate::transfers::tree::TreeStat, String> {
+    let sftp = sftp_for(&state, session_id).await?;
+    let fs = crate::transfers::tree::RemoteTree(sftp);
+    crate::transfers::tree::stat_tree(&fs, &path)
+        .await
+        .map_err(super::transfers::tree_stat_err)
+}
+
+/// Удалить папку на сервере со всем содержимым, снизу вверх (#127).
+///
+/// Ссылки удаляются сами, по ним не проходим. Остановить — `transfer_cancel(op_id)`;
+/// `op_id` придумывает окно, чтобы кнопка «Остановить» знала его заранее.
+#[tauri::command]
+pub async fn sftp_remove_tree(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+    op_id: Uuid,
+) -> Result<super::transfers::RemoveReport, String> {
+    refuse_remote_root(&path)?;
+    let sftp = sftp_for(&state, session_id).await?;
+    let fs = crate::transfers::tree::RemoteTree(sftp);
+    Ok(super::transfers::remove_tree_with_cancel(&state, &fs, &path, op_id).await)
+}
+
 #[tauri::command]
 pub async fn sftp_rename(
     state: State<'_, AppState>,
@@ -140,6 +188,58 @@ pub async fn sftp_rename(
 ) -> Result<(), String> {
     let sftp = sftp_for(&state, session_id).await?;
     sftp.rename(from, to).await.map_err(map_err)
+}
+
+/// Свойства файла на сервере: размер, даты, права, владелец (#131).
+///
+/// Ссылка показывается как ссылка (с адресом, куда она ведёт), а не как её
+/// цель: так человек видит, что именно он собирается менять.
+#[tauri::command]
+pub async fn sftp_stat(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+) -> Result<crate::sftp::FileProps, String> {
+    let sftp = sftp_for(&state, session_id).await?;
+    let meta = sftp.symlink_metadata(path.clone()).await.map_err(map_err)?;
+    let kind: crate::sftp::SftpEntryKind = meta.file_type().into();
+    let link_target = if kind == crate::sftp::SftpEntryKind::Symlink {
+        sftp.read_link(path.clone()).await.ok()
+    } else {
+        None
+    };
+    let mode = meta.permissions.map(|p| p & crate::sftp::MAX_MODE);
+    let names = state.owner_names.get(session_id, &sftp).await;
+    Ok(crate::sftp::FileProps {
+        name: path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string(),
+        path,
+        kind,
+        size: meta.size.unwrap_or(0),
+        modified: meta.mtime.map(i64::from),
+        accessed: meta.atime.map(i64::from),
+        mode,
+        symbolic: mode.map(crate::sftp::symbolic_mode),
+        owner: meta.user.clone().or_else(|| names.owner(meta.uid)),
+        group: meta.group.clone().or_else(|| names.group(meta.gid)),
+        link_target,
+    })
+}
+
+/// Сменить права файла или папки на сервере (#131). Только сами права,
+/// владельца и даты не трогаем. Рекурсии нет: на каталог с тысячей файлов
+/// такой вызов стал бы незаметным разрушением, и у него должен быть свой диалог.
+#[tauri::command]
+pub async fn sftp_chmod(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+    mode: u32,
+) -> Result<(), String> {
+    let mode = crate::sftp::check_chmod_mode(mode).map_err(map_err)?;
+    let sftp = sftp_for(&state, session_id).await?;
+    sftp.set_metadata(path, crate::sftp::mode_only(mode))
+        .await
+        .map_err(map_err)
 }
 
 /// Скачать удалённый файл в локальный путь (#123).
@@ -155,7 +255,9 @@ pub async fn sftp_download(
 ) -> Result<u64, String> {
     let sftp = sftp_for(&state, session_id).await?;
 
-    let mut remote = sftp.open(remote_path.clone()).await.map_err(map_err)?;
+    let mut remote = crate::sftp::fast_read::open(&sftp, &remote_path)
+        .await
+        .map_err(map_err)?;
     let mut local = tokio::fs::File::create(&local_path)
         .await
         .map_err(|e| format!("create '{local_path}' failed: {e}"))?;
@@ -177,6 +279,8 @@ pub async fn sftp_download(
         .flush()
         .await
         .map_err(|e| format!("flush '{local_path}' failed: {e}"))?;
+    drop(local);
+    crate::download_mark::mark_downloaded(std::path::Path::new(&local_path));
 
     info!(target: "sftp", "session {session_id}: downloaded {remote_path} ({total} bytes)");
     Ok(total)
@@ -234,7 +338,7 @@ async fn create_private(
 ) -> Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
     let attributes = FileAttributes {
         permissions: Some(0o600),
-        ..FileAttributes::default()
+        ..FileAttributes::empty()
     };
     sftp.open_with_flags_and_attributes(
         path,
@@ -290,6 +394,8 @@ pub async fn sftp_put_clipboard_image(
 /// Закрыть SFTP-подсистему, не трогая саму SSH-сессию и терминал.
 #[tauri::command]
 pub async fn sftp_close(state: State<'_, AppState>, session_id: Uuid) -> Result<(), String> {
+    // Без подсистемы правки отправлять некуда; временные копии убираем.
+    state.edits.stop_session(session_id).await;
     if let Some(sftp) = state.ssh.drop_sftp(session_id).await {
         if let Err(e) = sftp.close().await {
             warn!(target: "sftp", "session {session_id}: sftp close failed: {e}");

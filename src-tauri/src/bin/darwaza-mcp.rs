@@ -30,6 +30,111 @@ static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Идентификатор этой сессии: посредник живёт ровно столько, сколько сессия
 /// агента, поэтому достаточно номера процесса и времени запуска.
+/// Как назвался клиент: `clientInfo.name` из MCP, а если не назвался — имя
+/// родительского процесса (`claude`, `kimi`). Только для показа человеку.
+fn client_name() -> Option<String> {
+    pick_client(CLIENT.get().map(String::as_str), parent_process_name())
+}
+
+fn pick_client(announced: Option<&str>, parent: Option<String>) -> Option<String> {
+    announced
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .or(parent.filter(|n| !n.trim().is_empty()))
+}
+
+#[cfg(target_os = "linux")]
+fn parent_process_name() -> Option<String> {
+    let ppid = std::os::unix::process::parent_id();
+    let name = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+    Some(name.trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn parent_process_name() -> Option<String> {
+    let ppid = std::os::unix::process::parent_id();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &ppid.to_string()])
+        .output()
+        .ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    path.trim().rsplit('/').next().map(str::to_string)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn parent_process_name() -> Option<String> {
+    None
+}
+
+/// Имя сессии агента для окна подтверждения: так человек отличает параллельные
+/// сессии (`darwaza-core`, `darwaza-cyber`) друг от друга, а не видит у всех
+/// `claude-code`.
+///
+/// Берётся из файла сессии Claude Code `~/.claude/sessions/<pid>.json`, где
+/// `pid` — родитель этого процесса, а если его нет — из имени каталога
+/// проекта. Формат внутренний и нигде не описан, поэтому любая ошибка
+/// молча ведёт к следующему варианту. Соседние `*.key` не читаются никогда.
+fn agent_name() -> Option<String> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+        #[cfg(unix)]
+        {
+            let ppid = std::os::unix::process::parent_id();
+            let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude"))
+                });
+            if let Some(base) = base {
+                let path = base.join("sessions").join(format!("{ppid}.json"));
+                if let Some(text) = read_small(&path) {
+                    if let Some(name) = name_from_session_file(&text, session.as_deref()) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        std::env::var("CLAUDE_PROJECT_DIR")
+            .ok()
+            .and_then(|dir| project_name(&dir))
+    })
+    .clone()
+}
+
+/// Файл целиком, но не больше 64 КиБ: он чужой, и читать из него больше
+/// нечего.
+fn read_small(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Поле `name` из файла сессии. Если в файле и в окружении есть идентификатор
+/// сессии и они расходятся — файл чужой (pid переиспользован), берём не его.
+fn name_from_session_file(text: &str, env_session: Option<&str>) -> Option<String> {
+    let json: Value = serde_json::from_str(text).ok()?;
+    if let (Some(file), Some(env)) = (json.get("sessionId").and_then(Value::as_str), env_session) {
+        if file != env {
+            return None;
+        }
+    }
+    let name = json.get("name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.chars().take(64).collect())
+}
+
+/// Последняя часть пути проекта.
+fn project_name(dir: &str) -> Option<String> {
+    let name = dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()?.trim();
+    (!name.is_empty()).then(|| name.chars().take(64).collect())
+}
+
 fn session_id() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SESSION.get_or_init(|| {
@@ -608,7 +713,8 @@ fn ask_app(method: &str, params: Value) -> Result<Value, String> {
         "token": token,
         "method": method,
         "params": params,
-        "client": CLIENT.get(),
+        "client": client_name(),
+        "agent": agent_name(),
         "session": session_id(),
     });
     let mut line = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -744,6 +850,35 @@ fn state_dir() -> Result<std::path::PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_session_name_comes_from_the_claude_session_file() {
+        let file = r#"{"pid":5,"sessionId":"abc","cwd":"/x","name":"darwaza-cyber"}"#;
+        assert_eq!(name_from_session_file(file, Some("abc")).as_deref(), Some("darwaza-cyber"));
+        // Нет идентификатора в окружении — верим файлу.
+        assert_eq!(name_from_session_file(file, None).as_deref(), Some("darwaza-cyber"));
+        // Идентификаторы расходятся — файл чужой.
+        assert_eq!(name_from_session_file(file, Some("other")), None);
+        assert_eq!(name_from_session_file("не json", None), None);
+        assert_eq!(name_from_session_file(r#"{"name":"  "}"#, None), None);
+        assert_eq!(name_from_session_file(r#"{"cwd":"/x"}"#, None), None);
+    }
+
+    #[test]
+    fn project_name_is_the_last_path_part() {
+        assert_eq!(project_name("/home/u/PycharmProjects/darwaza/").as_deref(), Some("darwaza"));
+        assert_eq!(project_name("C:\\Users\\u\\darwaza").as_deref(), Some("darwaza"));
+        assert_eq!(project_name("/"), None);
+    }
+
+    /// Клиент, назвавшийся сам, важнее родительского процесса; без имени — процесс.
+    #[test]
+    fn the_announced_client_wins_over_the_parent_process() {
+        assert_eq!(pick_client(Some("claude-code"), Some("node".into())).as_deref(), Some("claude-code"));
+        assert_eq!(pick_client(None, Some("kimi".into())).as_deref(), Some("kimi"));
+        assert_eq!(pick_client(Some(" "), Some("claude".into())).as_deref(), Some("claude"));
+        assert_eq!(pick_client(None, None), None);
+    }
+
     use super::*;
 
     /// Имя канала совпадает с тем, что считает приложение (`agent::pipe_name`).

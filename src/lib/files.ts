@@ -42,3 +42,32 @@ export function formatModified(seconds: number | null | undefined, locale: strin
     return date.toISOString().slice(0, 10);
   }
 }
+
+/** Чем заполняется ячейка таблицы, когда значения нет: пустых мест в списке не бывает. */
+export const NO_VALUE = "—";
+
+/** Права как в `ls -l`, с буквой типа: `drwxr-xr-x`. Нет атрибута — прочерк. */
+export function modeString(kind: string, mode: number | null | undefined): string {
+  if (mode === null || mode === undefined) return NO_VALUE;
+  const type = kind === "dir" ? "d" : kind === "symlink" ? "l" : "-";
+  return type + permString(mode);
+}
+
+/** Владелец и группа одной строкой `user:group`; чего нет — прочерк. */
+export function ownerLabel(entry: { owner?: string | null; group?: string | null }): string {
+  if (!entry.owner && !entry.group) return NO_VALUE;
+  return `${entry.owner || NO_VALUE}:${entry.group || NO_VALUE}`;
+}
+
+/**
+ * Какие столбцы таблицы файлов помещаются в панель данной ширины. На узкой
+ * панели первыми уходят «Тип», затем «Владелец»; имя, дата и размер — всегда.
+ */
+export function fileTableColumns(width: number): { owner: boolean; type: boolean; template: string } {
+  const owner = width >= 600;
+  const type = width >= 720;
+  const template = ["minmax(0, 1fr)", "9.5rem", "5rem", owner ? "9rem" : "", type ? "5.5rem" : ""]
+    .filter(Boolean)
+    .join(" ");
+  return { owner, type, template };
+}

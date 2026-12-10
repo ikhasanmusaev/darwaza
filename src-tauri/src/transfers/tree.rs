@@ -18,12 +18,23 @@
 //!   поэтому на ошибке и при отмене он удаляется; уже скопированные до него
 //!   остаются, и об этом говорит итог;
 //! - **ошибка называет файл**, на котором всё остановилось.
+//!
+//! Здесь же удаление папки с содержимым (#127): тот же обход, те же стороны.
+//! Ссылка удаляется сама, а не то, на что она указывает.
 
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK: usize = 32 * 1024;
+/// Сколько **небольших** файлов копируется одновременно (#265). Каждый файл —
+/// это открытие, запись и закрытие, то есть несколько круговых путей: по
+/// одному тысяча мелочей на далёком сервере шла бы минутами.
+const SMALL_FILES_AT_ONCE: usize = 4;
+/// Большой файл читается конвейером из многих дескрипторов
+/// (`sftp::fast_read`), и несколько таких разом упёрлись бы в лимит открытых
+/// дескрипторов `sftp-server`. Поэтому большие идут по одному.
+const BIG_FILE: u64 = crate::sftp::fast_read::MIN_PARALLEL;
 /// Предохранители: дерево, которого человек не ожидал, не должно подвесить
 /// приложение и забить диск.
 const MAX_ENTRIES: usize = 200_000;
@@ -66,10 +77,19 @@ pub trait TreeFs: Send + Sync {
     async fn mkdir(&self, path: &str) -> Result<(), String>;
     async fn open_read(&self, path: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String>;
     async fn create_write(&self, path: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String>;
+    /// Удалить файл или ссылку (саму ссылку, не цель).
     async fn remove_file(&self, path: &str) -> Result<(), String>;
+    /// Удалить пустую папку.
+    async fn remove_dir(&self, path: &str) -> Result<(), String>;
     /// Поставить готовый `tmp` на место `target`, который уже есть. Прежний
     /// файл должен остаться целым, если подменить не вышло.
     async fn replace_with(&self, tmp: &str, target: &str) -> Result<(), String>;
+    /// Эта сторона — сервер: файлы, пришедшие с неё, чужие (#303, #304).
+    fn is_remote(&self) -> bool {
+        false
+    }
+    /// Пометить готовый файл как скачанный извне. Где метки нет — ничего.
+    fn mark_downloaded(&self, _path: &str) {}
 }
 
 /// Ошибка с путём, на котором остановились.
@@ -99,7 +119,9 @@ struct Plan {
     /// Папки, родители раньше детей. Пути относительные, через `/`.
     dirs: Vec<String>,
     files: Vec<(String, u64)>,
-    skipped: usize,
+    /// Ссылки, устройства, сокеты: внутрь не ходим, копировать не копируем,
+    /// а при удалении удаляем саму запись.
+    others: Vec<String>,
 }
 
 fn under(fs: &dyn TreeFs, root: &str, rel: &str) -> String {
@@ -131,9 +153,9 @@ fn temp_name(name: &str) -> String {
     format!(".{name}.{}.darwaza-part", &tag[..8])
 }
 
-/// Обход источника: сколько папок, файлов и байт. Ссылки пропускаются.
+/// Обход источника: сколько папок, файлов и байт. Внутрь ссылок не заходит.
 async fn scan(src: &dyn TreeFs, root: &str, cancel: &AtomicBool) -> Result<Plan, TreeError> {
-    let mut plan = Plan { dirs: Vec::new(), files: Vec::new(), skipped: 0 };
+    let mut plan = Plan { dirs: Vec::new(), files: Vec::new(), others: Vec::new() };
     // Очередь, а не рекурсия: так родители гарантированно идут раньше детей.
     let mut queue = std::collections::VecDeque::from([String::new()]);
     while let Some(rel) = queue.pop_front() {
@@ -156,12 +178,12 @@ async fn scan(src: &dyn TreeFs, root: &str, cancel: &AtomicBool) -> Result<Plan,
                     queue.push_back(child);
                 }
                 NodeKind::File => plan.files.push((child, node.size)),
-                NodeKind::Other => plan.skipped += 1,
+                NodeKind::Other => plan.others.push(child),
             }
-            if plan.dirs.len() + plan.files.len() > MAX_ENTRIES {
+            if plan.dirs.len() + plan.files.len() + plan.others.len() > MAX_ENTRIES {
                 return Err(TreeError {
                     path: rel,
-                    message: "слишком много файлов в одной передаче".into(),
+                    message: "слишком много записей в одном дереве".into(),
                 });
             }
         }
@@ -188,21 +210,27 @@ async fn free_name(dst: &dyn TreeFs, dir: &str, name: &str) -> Result<String, St
     Err(format!("не нашлось свободного имени для {name}"))
 }
 
-/// Скопировать один файл потоком. `Ok(false)` — отменено на середине.
+/// Нужно ли бросить копирование: человек отменил или уже упал другой файл.
+fn should_stop(cancel: &AtomicBool, failed: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed)
+}
+
+/// Скопировать один файл потоком. `Ok(false)` — брошено на середине.
+/// `on_bytes` получает, сколько байт только что записано.
 async fn copy_file(
     src: &dyn TreeFs,
     from: &str,
     dst: &dyn TreeFs,
     to: &str,
     cancel: &AtomicBool,
-    transferred: &mut u64,
-    on_chunk: &mut (dyn FnMut(u64) + Send),
+    failed: &AtomicBool,
+    on_bytes: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<bool, String> {
     let mut reader = src.open_read(from).await?;
     let mut writer = dst.create_write(to).await?;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if should_stop(cancel, failed) {
             return Ok(false);
         }
         let n = reader.read(&mut buf).await.map_err(|e| format!("чтение: {e}"))?;
@@ -210,12 +238,110 @@ async fn copy_file(
             break;
         }
         writer.write_all(&buf[..n]).await.map_err(|e| format!("запись: {e}"))?;
-        *transferred += n as u64;
-        on_chunk(*transferred);
+        on_bytes(n as u64);
     }
     writer.flush().await.map_err(|e| format!("запись: {e}"))?;
     writer.shutdown().await.map_err(|e| format!("запись: {e}"))?;
     Ok(true)
+}
+
+type FileFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, TreeError>> + Send + 'a>>;
+
+/// Всё, что нужно, чтобы скопировать один файл дерева.
+struct FileCopy<'a, 'p> {
+    src: &'a dyn TreeFs,
+    src_path: &'a str,
+    name: &'a str,
+    is_dir: bool,
+    dst: &'a dyn TreeFs,
+    dst_dir: &'a str,
+    top: &'a str,
+    merging: bool,
+    cancel: &'a AtomicBool,
+    failed: &'a AtomicBool,
+    progress: &'a std::sync::Mutex<(u64, &'p mut (dyn FnMut(Progress) + Send))>,
+    total: u64,
+}
+
+impl FileCopy<'_, '_> {
+    /// Скопировать файл `rel` (пустой для одиночного файла). `Ok(true)` —
+    /// скопирован целиком, `Ok(false)` — брошен: отменили или упал другой.
+    /// Недокопированный файл убирается в обоих случаях.
+    async fn copy(&self, rel: &str) -> Result<bool, TreeError> {
+        let from = if self.is_dir {
+            under(self.src, self.src_path, rel)
+        } else {
+            self.src_path.to_string()
+        };
+        let to = if self.is_dir {
+            under(self.dst, self.top, rel)
+        } else {
+            self.top.to_string()
+        };
+        let shown = if self.is_dir { rel.to_string() } else { self.name.to_string() };
+        let on_bytes = |n: u64| {
+            let mut guard = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 += n;
+            let done = guard.0;
+            (guard.1)(Progress {
+                transferred: done,
+                total: Some(self.total),
+                current: shown.clone(),
+            });
+        };
+        let fail = |message: String| TreeError { path: shown.clone(), message };
+        // Заменяем, только если файл там правда есть: остальное пишется как обычно.
+        let replacing = self.merging
+            && match self.dst.kind_of(&to).await {
+                Ok(None) => false,
+                Ok(Some((NodeKind::File, _))) => true,
+                Ok(Some(_)) => return Err(fail("на месте файла лежит папка с тем же именем".into())),
+                Err(message) => return Err(fail(message)),
+            };
+        let write_to = if replacing {
+            let (dir, file) = if self.is_dir {
+                split_target(self.dst, self.top, rel)
+            } else {
+                (self.dst_dir.to_string(), self.name.to_string())
+            };
+            self.dst.join(&dir, &temp_name(&file))
+        } else {
+            to.clone()
+        };
+        let copied = copy_file(
+            self.src,
+            &from,
+            self.dst,
+            &write_to,
+            self.cancel,
+            self.failed,
+            &on_bytes,
+        )
+        .await;
+        match copied {
+            Ok(true) => {
+                if replacing {
+                    if let Err(message) = self.dst.replace_with(&write_to, &to).await {
+                        self.dst.remove_file(&write_to).await.ok();
+                        return Err(fail(message));
+                    }
+                }
+                if self.src.is_remote() {
+                    self.dst.mark_downloaded(&to);
+                }
+                Ok(true)
+            }
+            Ok(false) => {
+                self.dst.remove_file(&write_to).await.ok();
+                Ok(false)
+            }
+            Err(message) => {
+                self.dst.remove_file(&write_to).await.ok();
+                Err(fail(message))
+            }
+        }
+    }
 }
 
 /// Скопировать `src_path` (папку или файл) в `dst_dir` на другой стороне.
@@ -247,7 +373,7 @@ pub async fn copy_tree(
             }
             Err(message) => return Err(TreeError { path: name.into(), message }),
         };
-        Plan { dirs: Vec::new(), files: vec![(String::new(), size)], skipped: 0 }
+        Plan { dirs: Vec::new(), files: vec![(String::new(), size)], others: Vec::new() }
     };
     let total: u64 = plan.files.iter().map(|(_, s)| *s).sum();
 
@@ -294,64 +420,192 @@ pub async fn copy_tree(
         }
     }
 
-    let mut transferred = 0u64;
+    // Счётчик байт и сам отчёт о ходе — под одним замком: общий прогресс
+    // растёт строго вперёд, хотя файлов несколько.
+    let progress = std::sync::Mutex::new((0u64, on_progress));
+    let failed = AtomicBool::new(false);
+    let context = FileCopy {
+        src,
+        src_path,
+        name,
+        is_dir,
+        dst,
+        dst_dir,
+        top: &top,
+        merging,
+        cancel,
+        failed: &failed,
+        progress: &progress,
+        total,
+    };
+
     let mut copied = 0usize;
-    for (rel, _) in &plan.files {
-        let from = if is_dir { under(src, src_path, rel) } else { src_path.to_string() };
-        let to = if is_dir { under(dst, &top, rel) } else { top.clone() };
-        let shown = if is_dir { rel.clone() } else { name.to_string() };
-        let current = shown.clone();
-        let mut tick = |done: u64| {
-            on_progress(Progress {
-                transferred: done,
-                total: Some(total),
-                current: current.clone(),
-            });
-        };
-        // Заменяем, только если файл там правда есть: остальное пишется как обычно.
-        let replacing = merging
-            && match dst.kind_of(&to).await {
-                Ok(None) => false,
-                Ok(Some((NodeKind::File, _))) => true,
-                Ok(Some(_)) => {
-                    return Err(TreeError {
-                        path: shown,
-                        message: "на месте файла лежит папка с тем же именем".into(),
-                    })
-                }
-                Err(message) => return Err(TreeError { path: shown, message }),
-            };
-        let write_to = if replacing {
-            let (dir, file) = if is_dir {
-                split_target(dst, &top, rel)
-            } else {
-                (dst_dir.to_string(), name.to_string())
-            };
-            dst.join(&dir, &temp_name(&file))
-        } else {
-            to.clone()
-        };
-        match copy_file(src, &from, dst, &write_to, cancel, &mut transferred, &mut tick).await {
-            Ok(true) => {
-                if replacing {
-                    if let Err(message) = dst.replace_with(&write_to, &to).await {
-                        dst.remove_file(&write_to).await.ok();
-                        return Err(TreeError { path: shown, message });
-                    }
-                }
-                copied += 1;
+    let mut first_error: Option<TreeError> = None;
+    let mut next = 0usize;
+    // `true` — идёт большой файл: с ним никто не соседствует.
+    let mut running: Vec<(bool, FileFuture<'_>)> = Vec::new();
+    loop {
+        while next < plan.files.len() && !should_stop(cancel, &failed) {
+            let (rel, size) = &plan.files[next];
+            let big = *size >= BIG_FILE;
+            let busy_with_big = running.iter().any(|(b, _)| *b);
+            if busy_with_big || (big && !running.is_empty()) || running.len() >= SMALL_FILES_AT_ONCE {
+                break;
             }
-            Ok(false) => {
-                dst.remove_file(&write_to).await.ok();
-                return Ok(Outcome::Cancelled { files: copied });
+            running.push((big, Box::pin(context.copy(rel))));
+            next += 1;
+        }
+        if running.is_empty() {
+            break;
+        }
+        // Ждём любого из начатых. Брошенные по ошибке или отмене доводятся
+        // сами: им нужно успеть убрать за собой недокопированный файл.
+        let (index, result) = std::future::poll_fn(|cx| {
+            for (i, (_, f)) in running.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(r) = f.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((i, r));
+                }
             }
-            Err(message) => {
-                dst.remove_file(&write_to).await.ok();
-                return Err(TreeError { path: shown, message });
+            std::task::Poll::Pending
+        })
+        .await;
+        drop(running.swap_remove(index));
+        match result {
+            Ok(true) => copied += 1,
+            Ok(false) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+                failed.store(true, Ordering::Relaxed);
             }
         }
     }
-    Ok(Outcome::Done { files: copied, bytes: transferred, skipped: plan.skipped, dest: top })
+    // Очередь пуста, но она всё ещё держит ссылки на `top`, а он уходит в итог.
+    drop(running);
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome::Cancelled { files: copied });
+    }
+    let transferred = progress.lock().unwrap_or_else(|e| e.into_inner()).0;
+    Ok(Outcome::Done { files: copied, bytes: transferred, skipped: plan.others.len(), dest: top })
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Удаление папки с содержимым (#127)
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Что лежит внутри папки — для подтверждения перед удалением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeStat {
+    /// Файлы, ссылки и прочие не-папки внутри, на любой глубине.
+    pub files: usize,
+    /// Папки внутри, без самой выбранной.
+    pub dirs: usize,
+    /// Суммарный размер обычных файлов. Ссылки не считаются: то, на что они
+    /// указывают, не удаляется.
+    pub bytes: u64,
+}
+
+impl TreeStat {
+    pub fn is_empty(&self) -> bool {
+        self.files == 0 && self.dirs == 0
+    }
+}
+
+/// Посчитать содержимое `path`. У файла и у ссылки содержимого нет — нули.
+pub async fn stat_tree(fs: &dyn TreeFs, path: &str) -> Result<TreeStat, TreeError> {
+    match fs.kind_of(path).await {
+        Ok(Some((NodeKind::Dir, _))) => {}
+        Ok(Some(_)) => return Ok(TreeStat::default()),
+        Ok(None) => return Err(TreeError { path: path.into(), message: "записи нет".into() }),
+        Err(message) => return Err(TreeError { path: path.into(), message }),
+    }
+    let plan = scan(fs, path, &AtomicBool::new(false)).await?;
+    Ok(TreeStat {
+        files: plan.files.len() + plan.others.len(),
+        dirs: plan.dirs.len(),
+        bytes: plan.files.iter().map(|(_, s)| *s).sum(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    /// `removed` — сколько записей удалено, включая саму папку.
+    Done { removed: usize },
+    /// Остановлено по просьбе человека; удалённое до этого не вернуть.
+    Cancelled { removed: usize },
+}
+
+/// Удаление остановилось на ошибке.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveError {
+    /// Полный путь записи, которую не удалось удалить.
+    pub path: String,
+    pub message: String,
+    /// Сколько записей уже удалено до неё.
+    pub removed: usize,
+}
+
+/// Удалить `root` со всем содержимым: сначала файлы и ссылки, потом папки от
+/// самых глубоких к верхней, саму `root` — последней.
+///
+/// Если `root` — файл или ссылка (в том числе на папку), удаляется только эта
+/// запись. На первой ошибке останавливается: продолжать после неё значило бы
+/// удалить часть того, что человек, увидев ошибку, мог решить сохранить.
+pub async fn remove_tree(
+    fs: &dyn TreeFs,
+    root: &str,
+    cancel: &AtomicBool,
+) -> Result<RemoveOutcome, RemoveError> {
+    let fail = |path: &str, message: String, removed: usize| RemoveError {
+        path: path.to_string(),
+        message,
+        removed,
+    };
+    match fs.kind_of(root).await {
+        Ok(Some((NodeKind::Dir, _))) => {}
+        Ok(Some(_)) => {
+            fs.remove_file(root).await.map_err(|m| fail(root, m, 0))?;
+            return Ok(RemoveOutcome::Done { removed: 1 });
+        }
+        Ok(None) => return Err(fail(root, "записи нет".into(), 0)),
+        Err(m) => return Err(fail(root, m, 0)),
+    }
+
+    let plan = scan(fs, root, cancel)
+        .await
+        .map_err(|e| fail(&under(fs, root, &e.path), e.message, 0))?;
+    let mut removed = 0usize;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RemoveOutcome::Cancelled { removed });
+    }
+
+    let leaves = plan.files.iter().map(|(rel, _)| rel).chain(plan.others.iter());
+    for rel in leaves {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RemoveOutcome::Cancelled { removed });
+        }
+        let path = under(fs, root, rel);
+        fs.remove_file(&path).await.map_err(|m| fail(&path, m, removed))?;
+        removed += 1;
+    }
+    // `plan.dirs` — родители раньше детей, значит с конца — дети раньше родителей.
+    for rel in plan.dirs.iter().rev() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RemoveOutcome::Cancelled { removed });
+        }
+        let path = under(fs, root, rel);
+        fs.remove_dir(&path).await.map_err(|m| fail(&path, m, removed))?;
+        removed += 1;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(RemoveOutcome::Cancelled { removed });
+    }
+    fs.remove_dir(root).await.map_err(|m| fail(root, m, removed))?;
+    removed += 1;
+    Ok(RemoveOutcome::Done { removed })
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -422,13 +676,31 @@ impl TreeFs for LocalTree {
     }
 
     async fn remove_file(&self, path: &str) -> Result<(), String> {
-        tokio::fs::remove_file(path).await.map_err(|e| e.to_string())
+        let result = tokio::fs::remove_file(path).await;
+        // На Windows ссылка на папку удаляется как папка; цель при этом цела.
+        #[cfg(windows)]
+        if result.is_err() {
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+                if meta.is_symlink() {
+                    return tokio::fs::remove_dir(path).await.map_err(|e| e.to_string());
+                }
+            }
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    async fn remove_dir(&self, path: &str) -> Result<(), String> {
+        tokio::fs::remove_dir(path).await.map_err(|e| e.to_string())
     }
 
     async fn replace_with(&self, tmp: &str, target: &str) -> Result<(), String> {
         // `rename` поверх существующего файла заменяет его одним шагом и на
         // unix, и на Windows (MoveFileEx с заменой).
         tokio::fs::rename(tmp, target).await.map_err(|e| e.to_string())
+    }
+
+    fn mark_downloaded(&self, path: &str) {
+        crate::download_mark::mark_downloaded(std::path::Path::new(path));
     }
 }
 
@@ -439,6 +711,10 @@ pub struct RemoteTree(pub std::sync::Arc<russh_sftp::client::SftpSession>);
 impl TreeFs for RemoteTree {
     fn join(&self, dir: &str, name: &str) -> String {
         crate::sftp::join_path(dir, name)
+    }
+
+    fn is_remote(&self) -> bool {
+        true
     }
 
     async fn kind_of(&self, path: &str) -> Result<Option<(NodeKind, u64)>, String> {
@@ -484,7 +760,7 @@ impl TreeFs for RemoteTree {
     }
 
     async fn open_read(&self, path: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> {
-        let f = self.0.open(path.to_string()).await.map_err(|e| e.to_string())?;
+        let f = crate::sftp::fast_read::open(&self.0, path).await?;
         Ok(Box::new(f))
     }
 
@@ -502,7 +778,12 @@ impl TreeFs for RemoteTree {
     }
 
     async fn remove_file(&self, path: &str) -> Result<(), String> {
+        // SSH_FXP_REMOVE удаляет саму ссылку, по ней не проходит.
         self.0.remove_file(path.to_string()).await.map_err(|e| e.to_string())
+    }
+
+    async fn remove_dir(&self, path: &str) -> Result<(), String> {
+        self.0.remove_dir(path.to_string()).await.map_err(|e| e.to_string())
     }
 
     async fn replace_with(&self, tmp: &str, target: &str) -> Result<(), String> {
@@ -682,6 +963,93 @@ mod tests {
         }
     }
 
+    /// Небольшие файлы копируются по несколько сразу, большой — в одиночку
+    /// (#265). Сторона считает, сколько записей открыто одновременно.
+    #[tokio::test]
+    async fn small_files_are_copied_side_by_side_and_big_ones_alone() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct Counters {
+            open: AtomicUsize,
+            max: AtomicUsize,
+            max_with_big: AtomicUsize,
+        }
+        struct Slow(Arc<Counters>);
+        struct Open(Arc<Counters>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.open.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl TreeFs for Slow {
+            fn join(&self, d: &str, n: &str) -> String { LocalTree.join(d, n) }
+            async fn kind_of(&self, p: &str) -> Result<Option<(NodeKind, u64)>, String> { LocalTree.kind_of(p).await }
+            async fn list(&self, d: &str) -> Result<Vec<Node>, String> { LocalTree.list(d).await }
+            async fn mkdir(&self, p: &str) -> Result<(), String> { LocalTree.mkdir(p).await }
+            async fn open_read(&self, p: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> {
+                let now = self.0.open.fetch_add(1, Ordering::SeqCst) + 1;
+                let _guard = Open(self.0.clone());
+                self.0.max.fetch_max(now, Ordering::SeqCst);
+                if p.ends_with("big.bin") {
+                    self.0.max_with_big.fetch_max(now, Ordering::SeqCst);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                LocalTree.open_read(p).await
+            }
+            async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
+            async fn remove_file(&self, p: &str) -> Result<(), String> { LocalTree.remove_file(p).await }
+            async fn remove_dir(&self, p: &str) -> Result<(), String> { LocalTree.remove_dir(p).await }
+            async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
+        }
+
+        let src = scratch("par-src");
+        let dst = scratch("par-dst");
+        std::fs::create_dir_all(src.join("many")).unwrap();
+        for i in 0..12 {
+            std::fs::write(src.join(format!("many/f{i:02}.txt")), format!("файл {i}")).unwrap();
+        }
+        std::fs::write(src.join("many/big.bin"), vec![7u8; BIG_FILE as usize + 1]).unwrap();
+
+        let counters = Arc::new(Counters::default());
+        let side = Slow(counters.clone());
+        let mut last = 0u64;
+        let mut cb = |p: Progress| {
+            assert!(p.transferred >= last, "прогресс пошёл назад");
+            last = p.transferred;
+        };
+        let result = copy_tree(
+            &side,
+            &src.join("many").to_string_lossy(),
+            "many",
+            true,
+            &LocalTree,
+            &dst.to_string_lossy(),
+            OnConflict::Rename,
+            &AtomicBool::new(false),
+            &mut cb,
+        )
+        .await
+        .unwrap();
+        match result {
+            Outcome::Done { files, bytes, .. } => {
+                assert_eq!(files, 13);
+                assert_eq!(bytes, last, "итог совпадает с последним отчётом");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(counters.max.load(Ordering::SeqCst), SMALL_FILES_AT_ONCE);
+        assert_eq!(counters.max_with_big.load(Ordering::SeqCst), 1, "большой не в одиночку");
+        for i in 0..12 {
+            assert_eq!(
+                std::fs::read_to_string(dst.join(format!("many/f{i:02}.txt"))).unwrap(),
+                format!("файл {i}")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_error_names_the_file_where_it_stopped() {
         let src = scratch("err-src");
@@ -698,6 +1066,7 @@ mod tests {
             }
             async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
             async fn remove_file(&self, p: &str) -> Result<(), String> { LocalTree.remove_file(p).await }
+            async fn remove_dir(&self, p: &str) -> Result<(), String> { LocalTree.remove_dir(p).await }
             async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
         }
         let dst2 = scratch("err-dst2");
@@ -825,6 +1194,7 @@ mod tests {
             }
             async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
             async fn remove_file(&self, p: &str) -> Result<(), String> { LocalTree.remove_file(p).await }
+            async fn remove_dir(&self, p: &str) -> Result<(), String> { LocalTree.remove_dir(p).await }
             async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
         }
         let mut cb = |_p: Progress| {};
@@ -844,5 +1214,245 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(std::fs::read_to_string(dst.join("app.conf")).unwrap(), "старый");
         no_temp_files(&dst);
+    }
+
+    // ── Удаление (#127) ──────────────────────────────────────────────────
+
+    /// Сторона, которая записывает каждое удаление и может сломаться или
+    /// попросить отмену на заданном шаге.
+    struct Recording {
+        log: std::sync::Mutex<Vec<String>>,
+        fail_on: Option<&'static str>,
+        cancel_after: Option<(usize, std::sync::Arc<AtomicBool>)>,
+    }
+
+    impl Recording {
+        fn new() -> Self {
+            Self { log: std::sync::Mutex::new(Vec::new()), fail_on: None, cancel_after: None }
+        }
+        fn note(&self, p: &str) -> Result<(), String> {
+            if self.fail_on.is_some_and(|f| p.ends_with(f)) {
+                return Err("доступ запрещён".into());
+            }
+            let mut log = self.log.lock().unwrap();
+            log.push(p.to_string());
+            if let Some((n, flag)) = &self.cancel_after {
+                if log.len() >= *n {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl TreeFs for Recording {
+        fn join(&self, d: &str, n: &str) -> String { LocalTree.join(d, n) }
+        async fn kind_of(&self, p: &str) -> Result<Option<(NodeKind, u64)>, String> { LocalTree.kind_of(p).await }
+        async fn list(&self, d: &str) -> Result<Vec<Node>, String> { LocalTree.list(d).await }
+        async fn mkdir(&self, p: &str) -> Result<(), String> { LocalTree.mkdir(p).await }
+        async fn open_read(&self, p: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> { LocalTree.open_read(p).await }
+        async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
+        async fn remove_file(&self, p: &str) -> Result<(), String> {
+            self.note(p)?;
+            LocalTree.remove_file(p).await
+        }
+        async fn remove_dir(&self, p: &str) -> Result<(), String> {
+            self.note(p)?;
+            LocalTree.remove_dir(p).await
+        }
+        async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
+    }
+
+    /// Локальная сторона, которая выдаёт себя за сервер.
+    struct PretendRemote;
+
+    #[async_trait]
+    impl TreeFs for PretendRemote {
+        fn join(&self, d: &str, n: &str) -> String { LocalTree.join(d, n) }
+        async fn kind_of(&self, p: &str) -> Result<Option<(NodeKind, u64)>, String> { LocalTree.kind_of(p).await }
+        async fn list(&self, d: &str) -> Result<Vec<Node>, String> { LocalTree.list(d).await }
+        async fn mkdir(&self, p: &str) -> Result<(), String> { LocalTree.mkdir(p).await }
+        async fn open_read(&self, p: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> { LocalTree.open_read(p).await }
+        async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
+        async fn remove_file(&self, p: &str) -> Result<(), String> { LocalTree.remove_file(p).await }
+        async fn remove_dir(&self, p: &str) -> Result<(), String> { LocalTree.remove_dir(p).await }
+        async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
+        fn is_remote(&self) -> bool { true }
+    }
+
+    /// Приёмник, который записывает, какие файлы ему велели пометить.
+    struct Marking(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl TreeFs for Marking {
+        fn join(&self, d: &str, n: &str) -> String { LocalTree.join(d, n) }
+        async fn kind_of(&self, p: &str) -> Result<Option<(NodeKind, u64)>, String> { LocalTree.kind_of(p).await }
+        async fn list(&self, d: &str) -> Result<Vec<Node>, String> { LocalTree.list(d).await }
+        async fn mkdir(&self, p: &str) -> Result<(), String> { LocalTree.mkdir(p).await }
+        async fn open_read(&self, p: &str) -> Result<Box<dyn AsyncRead + Unpin + Send>, String> { LocalTree.open_read(p).await }
+        async fn create_write(&self, p: &str) -> Result<Box<dyn AsyncWrite + Unpin + Send>, String> { LocalTree.create_write(p).await }
+        async fn remove_file(&self, p: &str) -> Result<(), String> { LocalTree.remove_file(p).await }
+        async fn remove_dir(&self, p: &str) -> Result<(), String> { LocalTree.remove_dir(p).await }
+        async fn replace_with(&self, t: &str, p: &str) -> Result<(), String> { LocalTree.replace_with(t, p).await }
+        fn mark_downloaded(&self, path: &str) {
+            self.0.lock().unwrap().push(path.to_string());
+        }
+    }
+
+    async fn copy_into(src: &dyn TreeFs, from: &Path, dst: &dyn TreeFs, to: &Path) {
+        let mut cb = |_: Progress| {};
+        copy_tree(
+            src,
+            &from.to_string_lossy(),
+            "proj",
+            true,
+            dst,
+            &to.to_string_lossy(),
+            OnConflict::Rename,
+            &AtomicBool::new(false),
+            &mut cb,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_from_a_server_are_marked_and_local_copies_are_not() {
+        let src = scratch("mark-src");
+        sample_tree(&src.join("proj"));
+
+        let from_server = scratch("mark-dst-remote");
+        let marking = Marking(std::sync::Mutex::new(Vec::new()));
+        copy_into(&PretendRemote, &src.join("proj"), &marking, &from_server).await;
+        let mut marked = marking.0.lock().unwrap().clone();
+        marked.sort();
+        assert_eq!(marked.len(), 3, "метка на каждом из трёх файлов: {marked:?}");
+        assert!(marked.iter().all(|p| p.starts_with(&*from_server.to_string_lossy())));
+        assert!(marked.iter().any(|p| p.ends_with("two.txt")));
+
+        let from_disk = scratch("mark-dst-local");
+        let quiet = Marking(std::sync::Mutex::new(Vec::new()));
+        copy_into(&LocalTree, &src.join("proj"), &quiet, &from_disk).await;
+        assert!(quiet.0.lock().unwrap().is_empty(), "с локального диска метка не нужна");
+    }
+
+    #[tokio::test]
+    async fn stat_counts_files_dirs_and_bytes_inside() {
+        let root = scratch("stat");
+        sample_tree(&root.join("proj"));
+        let stat = stat_tree(&LocalTree, &root.join("proj").to_string_lossy()).await.unwrap();
+        assert_eq!(stat, TreeStat { files: 3, dirs: 3, bytes: 100 + 70_000 + "два".len() as u64 });
+
+        std::fs::create_dir(root.join("hollow")).unwrap();
+        let empty = stat_tree(&LocalTree, &root.join("hollow").to_string_lossy()).await.unwrap();
+        assert!(empty.is_empty(), "пустая папка — как раньше, без подсчёта");
+        let file = stat_tree(&LocalTree, &root.join("proj/top.txt").to_string_lossy()).await.unwrap();
+        assert!(file.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_goes_bottom_up_and_the_folder_itself_is_last() {
+        let root = scratch("rm-order");
+        let proj = root.join("proj");
+        sample_tree(&proj);
+        let fs = Recording::new();
+
+        let outcome = remove_tree(&fs, &proj.to_string_lossy(), &AtomicBool::new(false)).await.unwrap();
+        // 3 файла + папки a, a/b, empty + сама proj.
+        assert_eq!(outcome, RemoveOutcome::Done { removed: 7 });
+        assert!(!proj.exists());
+
+        let log = fs.log.lock().unwrap().clone();
+        assert_eq!(log.last().unwrap(), &proj.to_string_lossy().to_string());
+        // Никакая запись не удаляется раньше того, что лежит внутри неё.
+        for (i, path) in log.iter().enumerate() {
+            let prefix = format!("{path}/");
+            assert!(
+                log[i + 1..].iter().all(|later| !later.starts_with(&prefix)),
+                "{path} удалена раньше своего содержимого: {log:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_deletes_the_link_and_never_what_it_points_to() {
+        let root = scratch("rm-link");
+        let proj = root.join("proj");
+        sample_tree(&proj);
+        let outside = scratch("rm-link-outside");
+        std::fs::write(outside.join("keep.txt"), "чужое").unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("keep.txt"), proj.join("file-link")).unwrap();
+
+        // В подсчёте ссылки — по записи, без содержимого цели.
+        let stat = stat_tree(&LocalTree, &proj.to_string_lossy()).await.unwrap();
+        assert_eq!(stat.files, 5);
+        assert_eq!(stat.dirs, 3);
+
+        let outcome = remove_tree(&LocalTree, &proj.to_string_lossy(), &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(outcome, RemoveOutcome::Done { removed: 9 });
+        assert!(!proj.exists());
+        assert_eq!(std::fs::read_to_string(outside.join("keep.txt")).unwrap(), "чужое");
+
+        // Выбрана сама ссылка на папку: уходит только ссылка.
+        let link = root.join("link-to-dir");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let stat = stat_tree(&LocalTree, &link.to_string_lossy()).await.unwrap();
+        assert!(stat.is_empty(), "внутрь ссылки не заглядываем");
+        let outcome = remove_tree(&LocalTree, &link.to_string_lossy(), &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(outcome, RemoveOutcome::Done { removed: 1 });
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(outside.join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn remove_stops_on_the_first_error_and_says_how_much_is_gone() {
+        let root = scratch("rm-err");
+        let proj = root.join("proj");
+        sample_tree(&proj);
+        let mut fs = Recording::new();
+        fs.fail_on = Some("two.txt");
+
+        let err = remove_tree(&fs, &proj.to_string_lossy(), &AtomicBool::new(false)).await.unwrap_err();
+        assert!(err.path.ends_with("a/b/two.txt"), "{}", err.path);
+        assert!(err.message.contains("доступ запрещён"));
+        assert_eq!(err.removed, 2, "top.txt и a/one.bin уже удалены");
+        // Дальше не пошли: папки и сам файл на месте.
+        assert!(proj.join("a/b/two.txt").exists());
+        assert!(proj.join("empty").is_dir());
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_removal_between_entries() {
+        let root = scratch("rm-cancel");
+        let proj = root.join("proj");
+        sample_tree(&proj);
+
+        // Отмена до начала: не удаляется ничего.
+        let cancel = AtomicBool::new(true);
+        let outcome = remove_tree(&LocalTree, &proj.to_string_lossy(), &cancel).await.unwrap();
+        assert_eq!(outcome, RemoveOutcome::Cancelled { removed: 0 });
+        assert!(proj.join("top.txt").exists());
+
+        // Отмена после первого удаления: остальное цело.
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut fs = Recording::new();
+        fs.cancel_after = Some((1, flag.clone()));
+        let outcome = remove_tree(&fs, &proj.to_string_lossy(), &flag).await.unwrap();
+        assert_eq!(outcome, RemoveOutcome::Cancelled { removed: 1 });
+        assert!(!proj.join("top.txt").exists());
+        assert!(proj.join("a/one.bin").exists());
+        assert!(proj.is_dir());
+    }
+
+    #[tokio::test]
+    async fn removing_what_is_not_there_is_an_error_with_the_path() {
+        let root = scratch("rm-missing");
+        let gone = root.join("nope");
+        let err = remove_tree(&LocalTree, &gone.to_string_lossy(), &AtomicBool::new(false)).await.unwrap_err();
+        assert_eq!(err.path, gone.to_string_lossy());
+        assert_eq!(err.removed, 0);
     }
 }

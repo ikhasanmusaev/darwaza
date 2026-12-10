@@ -36,6 +36,8 @@ export interface PendingPlan {
   hostUser: string;
   /** Как назвался агент — со слов самого агента, проверить нечем. */
   client: string;
+  /** Имя сессии агента (`darwaza-cyber`); пусто, если не назвалась. */
+  agent: string;
   session: string;
   /** Зачем это делается — словами агента. */
   intent: string;
@@ -128,18 +130,23 @@ export const useAgentPlansStore = defineStore("agentPlans", () => {
    */
   async function refresh(): Promise<void> {
     try {
-      queue.value = await invoke<PendingPlan[]>("agent_plans_pending");
-      gone.value = {};
+      const pending = await invoke<PendingPlan[]>("agent_plans_pending");
+      // Слияние, а не замена: пока шёл запрос, событие нового плана уже могло
+      // прийти и лечь в очередь — замена стёрла бы его, и план висел бы
+      // невидимым до самого предела ожидания.
+      const known = new Set(queue.value.map((p) => p.id));
+      queue.value = [...queue.value, ...pending.filter((p) => !known.has(p.id))];
     } catch {
       // Молча: доступ агента — дополнение, а не условие работы. Окно, не
       // открывшееся из-за недоступной очереди планов, отрезало бы человека
       // от собственных серверов на ровном месте.
-      queue.value = [];
     }
   }
 
   async function subscribe(): Promise<UnlistenFn> {
-    await refresh();
+    // Сначала слушатели, потом запрос уже ожидающих: в обратном порядке план,
+    // пришедший между ответом и подпиской, не попадал никуда. Повтор исключён
+    // проверкой по id.
     const unlistenPlan = await listen<PendingPlan>(PLAN_EVENT, (e) => {
       // Повтор возможен, если событие пришло сразу после refresh.
       if (!queue.value.some((p) => p.id === e.payload.id)) {
@@ -157,6 +164,7 @@ export const useAgentPlansStore = defineStore("agentPlans", () => {
     const unlistenResult = await listen<PlanReport>(PLAN_RESULT_EVENT, (e) => {
       results.value = [...results.value.filter((r) => r.planId !== e.payload.planId), e.payload];
     });
+    await refresh();
     return () => {
       unlistenPlan();
       unlistenResult();

@@ -22,10 +22,10 @@ const PREVIEW = {
     {
       hostname: "changed.example.com:2222",
       keyType: "ssh-rsa",
-      fingerprint: "SHA256:cccNEW",
+      fingerprint: "SHA256:9Yk3xQvT2mR8pL4nW7sD1cF6hJ0bV5gA3eZ8uK2yX4M",
       alreadyKnown: false,
       conflicts: true,
-      currentFingerprint: "SHA256:cccOLD",
+      currentFingerprint: "SHA256:4Bn7mK1qW9zR3tY6uP0sX2vC8dG5hL7jN4aE1fT9wQ6",
     },
   ],
   skippedHashed: 4,
@@ -77,7 +77,8 @@ test.describe("S17 — known_hosts import", () => {
     await expect(boxes.nth(2)).not.toBeChecked();
 
     // Пропущенные записи посчитаны и показаны
-    await expect(page.getByText(/7/)).toBeVisible();
+    // Именно строка итога: цифра 7 встречается и в полных отпечатках.
+    await expect(page.getByText("O'tkazib yuborilgan yozuvlar: 7")).toBeVisible();
 
     await page.getByTestId("known-hosts-import-run").click();
     await expect.poll(() => state.imported.length).toBe(1);
@@ -98,5 +99,19 @@ test.describe("S17 — known_hosts import", () => {
     await page.getByTestId("known-hosts-import-run").click();
 
     await expect.poll(() => state.imported.length).toBe(2);
+  });
+
+  test("отпечатки показаны целиком, в том числе у конфликта", async ({ page }) => {
+    await mockTauriInvoke(page, makeHandlers({ imported: [] }));
+    await page.goto("/settings/known-hosts");
+    await page.getByTestId("known-hosts-import").click();
+
+    const row = page.getByTestId("known-hosts-import-list").locator("li").nth(2);
+    const incoming = row.getByTestId("known-hosts-import-fingerprint");
+    await expect(incoming).toHaveText("SHA256:9Yk3xQvT2mR8pL4nW7sD1cF6hJ0bV5gA3eZ8uK2yX4M");
+    await expect(incoming).toHaveCSS("text-overflow", "clip");
+    const current = row.getByTestId("known-hosts-import-current");
+    await expect(current).toContainText("SHA256:4Bn7mK1qW9zR3tY6uP0sX2vC8dG5hL7jN4aE1fT9wQ6");
+    await expect(current).toHaveCSS("text-overflow", "clip");
   });
 });

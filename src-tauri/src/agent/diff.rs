@@ -25,62 +25,142 @@ pub enum DiffLine {
     },
 }
 
+impl DiffLine {
+    pub fn text_mut(&mut self) -> &mut String {
+        match self {
+            DiffLine::Context { text } | DiffLine::Removed { text } | DiffLine::Added { text } => {
+                text
+            }
+        }
+    }
+}
+
 /// Сколько неизменных строк показывать вокруг правки.
 const CONTEXT: usize = 3;
 
-/// Построить показ разницы двух версий файла.
-///
-/// Намеренно простой построчный алгоритм: общее начало, общий конец,
-/// изменённая середина. Настоящий алгоритм различий дал бы более аккуратный
-/// результат на перестановках, но здесь важнее, чтобы человек **доверял**
-/// показанному, а не чтобы оно было минимальным. Правка конфига — это почти
-/// всегда несколько строк подряд.
+/// Больше этого (строк × строк) точное сравнение не считаем: середина
+/// показывается одним участком. Это хуже читается, но ничего не скрывает.
+const MAX_CELLS: usize = 4_000_000;
+
+/// Стоит между участками вместо пропущенных неизменных строк.
+const GAP: &str = "⋯";
+
+/// Дописывается к последней строке, если перевод строки есть только у другой
+/// версии: иначе такая правка не видна вовсе.
+const NO_NEWLINE: &str = " ⟨no newline at end⟩";
+
+/// Построить показ разницы двух версий файла (A8): каждое изменённое место —
+/// свой участок. Одним куском две правки в разных концах конфига показывались
+/// как «удалить всё и написать заново», и настоящее изменение в нём терялось.
 pub fn diff(before: &str, after: &str) -> Vec<DiffLine> {
-    let old: Vec<&str> = before.lines().collect();
-    let new: Vec<&str> = after.lines().collect();
+    let (old, new) = split_both(before, after);
+    with_context(compare(&old, &new))
+}
 
-    // Общее начало.
-    let mut head = 0;
-    while head < old.len() && head < new.len() && old[head] == new[head] {
-        head += 1;
+/// Строки обеих версий. `\r` отбрасывается, только если он всюду и там и там:
+/// смена концов строк — тоже правка, и человек должен её видеть.
+fn split_both(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let mut old = split(before);
+    let mut new = split(after);
+
+    if old.iter().chain(&new).all(|l| l.ends_with('\r')) {
+        for line in old.iter_mut().chain(new.iter_mut()) {
+            line.pop();
+        }
     }
 
-    // Общий конец, не залезая в уже совпавшее начало.
-    let mut tail = 0;
-    while tail < old.len() - head.min(old.len())
-        && tail < new.len() - head.min(new.len())
-        && old[old.len() - 1 - tail] == new[new.len() - 1 - tail]
-    {
-        tail += 1;
+    if !before.is_empty() && !after.is_empty() {
+        let (a, b) = (before.ends_with('\n'), after.ends_with('\n'));
+        if a != b {
+            let without = if a { &mut new } else { &mut old };
+            if let Some(last) = without.last_mut() {
+                last.push_str(NO_NEWLINE);
+            }
+        }
     }
+    (old, new)
+}
 
-    let mut lines = Vec::new();
-
-    let context_start = head.saturating_sub(CONTEXT);
-    for line in old.iter().take(head).skip(context_start) {
-        lines.push(DiffLine::Context {
-            text: (*line).to_string(),
-        });
+fn split(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
     }
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n').map(str::to_string).collect()
+}
 
-    for line in old.iter().take(old.len() - tail).skip(head) {
-        lines.push(DiffLine::Removed {
-            text: (*line).to_string(),
-        });
-    }
-    for line in new.iter().take(new.len() - tail).skip(head) {
-        lines.push(DiffLine::Added {
-            text: (*line).to_string(),
-        });
-    }
+/// Полная разница: все строки, включая неизменные.
+fn compare(old: &[String], new: &[String]) -> Vec<DiffLine> {
+    let context = |t: &String| DiffLine::Context { text: t.clone() };
+    let removed = |t: &String| DiffLine::Removed { text: t.clone() };
+    let added = |t: &String| DiffLine::Added { text: t.clone() };
 
-    for line in old.iter().skip(old.len() - tail).take(CONTEXT) {
-        lines.push(DiffLine::Context {
-            text: (*line).to_string(),
-        });
-    }
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a = &old[head..old.len() - tail];
+    let b = &new[head..new.len() - tail];
 
+    let mut lines: Vec<DiffLine> = old[..head].iter().map(context).collect();
+    let (mut i, mut j) = (0, 0);
+    let width = b.len() + 1;
+    if (a.len() + 1).saturating_mul(width) <= MAX_CELLS {
+        // Наибольшая общая подпоследовательность остатков a[i..] и b[j..].
+        let mut common = vec![0u32; (a.len() + 1) * width];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                common[i * width + j] = if a[i] == b[j] {
+                    common[(i + 1) * width + j + 1] + 1
+                } else {
+                    common[(i + 1) * width + j].max(common[i * width + j + 1])
+                };
+            }
+        }
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                lines.push(context(&a[i]));
+                i += 1;
+                j += 1;
+            } else if common[(i + 1) * width + j] >= common[i * width + j + 1] {
+                lines.push(removed(&a[i]));
+                i += 1;
+            } else {
+                lines.push(added(&b[j]));
+                j += 1;
+            }
+        }
+    }
+    lines.extend(a[i..].iter().map(removed));
+    lines.extend(b[j..].iter().map(added));
+    lines.extend(old[old.len() - tail..].iter().map(context));
     lines
+}
+
+/// Оставить правки и `CONTEXT` строк вокруг каждой.
+fn with_context(lines: Vec<DiffLine>) -> Vec<DiffLine> {
+    let changed: Vec<bool> = lines
+        .iter()
+        .map(|l| !matches!(l, DiffLine::Context { .. }))
+        .collect();
+    let mut shown = Vec::new();
+    let mut skipped = false;
+    for (i, line) in lines.into_iter().enumerate() {
+        let near = i.saturating_sub(CONTEXT)..(i + CONTEXT + 1).min(changed.len());
+        if !changed[near].contains(&true) {
+            skipped = true;
+            continue;
+        }
+        if skipped && !shown.is_empty() {
+            shown.push(DiffLine::Context { text: GAP.into() });
+        }
+        skipped = false;
+        shown.push(line);
+    }
+    shown
 }
 
 /// Есть ли вообще изменения.
@@ -98,18 +178,49 @@ pub fn has_changes(lines: &[DiffLine]) -> bool {
 /// Приложение добавляет то, о чём агент забудет: сломанный конфиг не должен
 /// доехать до перезапуска. Возвращаем `None`, если проверять нечем — тогда
 /// перезапуск идёт как есть, но об этом стоит сказать человеку.
-pub fn validation_command(path: &str) -> Option<&'static str> {
+///
+/// `systemd-analyze verify` без пути падает с «Too few arguments» — и раньше
+/// так и падало: любой записанный юнит откатывался. Поэтому путь передаём, и
+/// только для самих юнитов: дополнения в `*.service.d/*.conf` эта команда
+/// проверить не умеет и отвергает как «не юнит».
+pub fn validation_command(path: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     if path.contains("/nginx/") || name == "nginx.conf" {
-        return Some("nginx -t");
+        return Some("nginx -t".to_string());
     }
     if path.contains("/ssh/sshd_config") || name == "sshd_config" {
-        return Some("sshd -t");
+        return Some("sshd -t".to_string());
     }
-    if name.ends_with(".service") || path.contains("/systemd/") {
-        return Some("systemd-analyze verify");
+    if is_systemd_unit(name) {
+        return Some(format!("systemd-analyze verify {}", shell_quote(path)));
     }
     None
+}
+
+/// Имя файла — юнит systemd (а не дополнение `.conf` к нему).
+fn is_systemd_unit(name: &str) -> bool {
+    const KINDS: [&str; 10] = [
+        "service",
+        "socket",
+        "timer",
+        "mount",
+        "automount",
+        "path",
+        "target",
+        "slice",
+        "swap",
+        "scope",
+    ];
+    match name.rsplit_once('.') {
+        Some((stem, kind)) => !stem.is_empty() && KINDS.contains(&kind),
+        None => false,
+    }
+}
+
+/// Строка в одинарных кавычках для shell: путь с пробелом или `;` остаётся
+/// одним аргументом, а не превращается во вторую команду.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Чем проверяется конфигурация службы перед её перезапуском (#215).
@@ -219,20 +330,81 @@ mod tests {
     fn config_gets_its_validation_command() {
         // То, о чём агент забудет: сломанный конфиг не должен доехать до
         // перезапуска службы.
+        let check = |path| validation_command(path);
+        assert_eq!(check("/etc/nginx/nginx.conf").as_deref(), Some("nginx -t"));
         assert_eq!(
-            validation_command("/etc/nginx/nginx.conf"),
+            check("/etc/nginx/sites-enabled/site").as_deref(),
             Some("nginx -t")
         );
+        assert_eq!(check("/etc/ssh/sshd_config").as_deref(), Some("sshd -t"));
+        assert_eq!(check("/srv/app/config.yml"), None, "проверять нечем");
+    }
+
+    #[test]
+    fn systemd_unit_is_verified_by_its_path() {
+        // Без пути `systemd-analyze verify` отвечает «Too few arguments», и
+        // каждый записанный юнит откатывался как сломанный.
         assert_eq!(
-            validation_command("/etc/nginx/sites-enabled/site"),
-            Some("nginx -t")
+            validation_command("/etc/systemd/system/app.service").as_deref(),
+            Some("systemd-analyze verify '/etc/systemd/system/app.service'")
         );
-        assert_eq!(validation_command("/etc/ssh/sshd_config"), Some("sshd -t"));
         assert_eq!(
-            validation_command("/srv/app/config.yml"),
+            validation_command("/etc/systemd/system/stats.timer").as_deref(),
+            Some("systemd-analyze verify '/etc/systemd/system/stats.timer'")
+        );
+        assert_eq!(
+            validation_command("/etc/systemd/system/app.service.d/override.conf"),
             None,
-            "проверять нечем"
+            "дополнение verify не проверяет"
         );
+        assert_eq!(validation_command("/etc/systemd/system.conf"), None);
+    }
+
+    #[test]
+    fn unit_path_stays_one_argument() {
+        assert_eq!(
+            validation_command("/tmp/a b;rm -rf ~/x'y.service").as_deref(),
+            Some("systemd-analyze verify '/tmp/a b;rm -rf ~/x'\\''y.service'")
+        );
+    }
+
+    /// Две правки в разных концах файла — два участка, а не весь файл (A8).
+    #[test]
+    fn distant_changes_are_shown_separately() {
+        let before: String = (1..=50).map(|i| format!("{i}\n")).collect();
+        let after = before.replace("\n5\n", "\nпять\n").replace("\n45\n", "\n");
+        let lines = diff(&before, &after);
+        assert_eq!(removed(&lines), ["5", "45"]);
+        assert_eq!(added(&lines), ["пять"]);
+        let gaps = lines
+            .iter()
+            .filter(|l| matches!(l, DiffLine::Context { text } if text == GAP))
+            .count();
+        assert_eq!(gaps, 1);
+    }
+
+    /// Концы строк — тоже правка (A8).
+    #[test]
+    fn line_ending_changes_are_visible() {
+        let lines = diff("a\nb\n", "a\r\nb\n");
+        assert_eq!(added(&lines), ["a\r"]);
+        // Всюду CRLF — показывать нечего.
+        let lines = diff("a\r\nb\r\n", "a\r\nc\r\n");
+        assert_eq!(added(&lines), ["c"]);
+        // Пропал последний перевод строки.
+        let lines = diff("a\nb\n", "a\nb");
+        assert_eq!(removed(&lines), ["b"]);
+        assert_eq!(added(&lines), [format!("b{NO_NEWLINE}")]);
+    }
+
+    /// Большой файл не пропадает из показа, когда точное сравнение дорого.
+    #[test]
+    fn a_huge_change_is_still_shown_in_full() {
+        let before: String = (0..3000).map(|i| format!("a{i}\n")).collect();
+        let after: String = (0..3000).map(|i| format!("b{i}\n")).collect();
+        let lines = diff(&before, &after);
+        assert_eq!(removed(&lines).len(), 3000);
+        assert_eq!(added(&lines).len(), 3000);
     }
 
     #[test]

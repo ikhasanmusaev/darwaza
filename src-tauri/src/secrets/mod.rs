@@ -68,49 +68,61 @@ pub async fn delete(db: &SqlitePool, master: &MasterKeyring, kind: &str, id: i64
 ///
 /// Возвращает число перенесённых записей. Ошибки отдельных identity не
 /// прерывают перенос: у одной может не быть пароля вовсе, и это норма.
+///
+/// Переносятся и данные входа в синхронизацию (ревью 2026-11-17, S1): иначе
+/// ключ записей остался бы в keyring после включения мастер-пароля — ровно
+/// там, откуда его и надо было убрать.
 pub async fn migrate(
     db: &SqlitePool,
     master: &MasterKeyring,
     to_vault: bool,
 ) -> Result<usize, String> {
-    let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM identities")
-        .fetch_all(db)
-        .await
-        .map_err(map_err)?;
-
     let mut moved = 0usize;
-    for (id,) in ids {
-        for kind in [
-            keyring_store::kinds::PASSWORD,
-            keyring_store::kinds::PASSPHRASE,
-        ] {
-            if to_vault {
-                // keyring → vault
-                match keyring_store::get(kind, id) {
-                    Ok(Some(secret)) => {
-                        master
-                            .store_secret(db, kind, id, &secret)
-                            .await
-                            .map_err(map_err)?;
-                        let _ = keyring_store::delete(kind, id);
-                        moved += 1;
-                    }
-                    _ => continue,
+    for (kind, id) in records(db).await? {
+        if to_vault {
+            // keyring → vault
+            match keyring_store::get(kind, id) {
+                Ok(Some(secret)) => {
+                    master
+                        .store_secret(db, kind, id, &secret)
+                        .await
+                        .map_err(map_err)?;
+                    let _ = keyring_store::delete(kind, id);
+                    moved += 1;
                 }
-            } else {
-                // vault → keyring
-                match master.load_secret(db, kind, id).await {
-                    Ok(Some(secret)) => {
-                        keyring_store::set(kind, id, &secret)?;
-                        let _ = master.delete_secret(db, kind, id).await;
-                        moved += 1;
-                    }
-                    _ => continue,
+                _ => continue,
+            }
+        } else {
+            // vault → keyring
+            match master.load_secret(db, kind, id).await {
+                Ok(Some(secret)) => {
+                    keyring_store::set(kind, id, &secret)?;
+                    let _ = master.delete_secret(db, kind, id).await;
+                    moved += 1;
                 }
+                _ => continue,
             }
         }
     }
     Ok(moved)
+}
+
+/// Все записи, которые живут то в keyring, то в `vault`: пароли и passphrase
+/// учёток плюс данные входа в синхронизацию.
+async fn records(db: &SqlitePool) -> Result<Vec<(&'static str, i64)>, String> {
+    let ids: Vec<(i64,)> = sqlx::query_as("SELECT id FROM identities")
+        .fetch_all(db)
+        .await
+        .map_err(map_err)?;
+    let mut out = Vec::with_capacity(ids.len() * 2 + 3);
+    for (id,) in ids {
+        out.push((keyring_store::kinds::PASSWORD, id));
+        out.push((keyring_store::kinds::PASSPHRASE, id));
+    }
+    for kind in crate::sync::session::KINDS {
+        out.push((kind, crate::sync::session::ONLY));
+    }
+    Ok(out)
 }
 
 /// Настройка «перенос записей keyring со старого имени выполнен».

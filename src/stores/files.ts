@@ -7,10 +7,12 @@ import { listenSessionEvents } from "../lib/eventBus";
 import { errorText } from "../lib/errors";
 import { useSessionsStore } from "./sessions";
 import { useTransfersStore } from "./transfers";
-import type { TreeEndpoint } from "../api/transfers";
+import type { RemoveReport, TreeEndpoint, TreeStat } from "../api/transfers";
+import type { FileProps, Preview } from "../api/sftp";
 import { useConflictsStore } from "./conflicts";
 import { planTransfers } from "../lib/transferPlan";
 import { nextSelection } from "../lib/selection";
+import { addedPaths, carrySelection } from "../lib/listDiff";
 
 /**
  * Экран SFTP: две панели, в каждой — компьютер или любой сервер (#sftp-screen).
@@ -26,8 +28,11 @@ export interface FileEntry {
   kind: "dir" | "file" | "symlink" | "other";
   size: number;
   modified: number | null;
-  /** Unix-режим; у локальных записей его нет. */
+  /** Unix-режим вместе с типом; на Windows у локальных записей null. */
   permissions?: number | null;
+  /** Имя владельца, если известно, иначе номер; null или нет поля — прочерк. */
+  owner?: string | null;
+  group?: string | null;
 }
 
 export type Source = { kind: "local" } | { kind: "host"; hostId: number };
@@ -50,6 +55,24 @@ interface Pane {
   selected: FileEntry | null;
   /** Все выбранные (Ctrl/⌘ и Shift): их передаём и удаляем. */
   picked: FileEntry[];
+  /**
+   * Пути записей, появившихся при последнем обновлении той же папки
+   * (скопировали, загрузили, создали). Панель подсвечивает их и прокручивает
+   * к ним. При переходе в другую папку пусто.
+   */
+  added: string[];
+  /** Растёт с каждым обновлением, где что-то добавилось: по нему панель замечает новое. */
+  addedSeq: number;
+  /** Файлы открыты от имени root (#262): `sessionId` — канал `sftp-server` под sudo. */
+  root: boolean;
+  /** Обычное соединение, поверх которого открыт root-канал. */
+  rootParent: string | null;
+  /**
+   * `sudo` на этом сервере просит пароль: прошлый `openAsRoot` отказал именно
+   * поэтому. Вид по этому признаку спрашивает пароль, а не сравнивает тексты
+   * ошибок.
+   */
+  needsRootPassword: boolean;
 }
 
 function emptyPane(): Pane {
@@ -64,10 +87,21 @@ function emptyPane(): Pane {
     opError: null,
     selected: null,
     picked: [],
+    added: [],
+    addedSeq: 0,
+    root: false,
+    rootParent: null,
+    needsRootPassword: false,
   };
 }
 
 const other = (side: Side): Side => (side === "left" ? "right" : "left");
+
+/** Код отказа `sftp_root_open`, означающий «нужен пароль sudo». */
+const ROOT_PASSWORD_REQUIRED = "errors.rootSftpPasswordRequired";
+
+/** Сырой код ошибки от backend — до перевода в текст. */
+const codeOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** Объединить путь на сервере с именем. */
 function joinRemote(dir: string, name: string): string {
@@ -131,7 +165,13 @@ export const useFilesStore = defineStore("files", () => {
 
   /** Закрыть своё соединение, если им больше никто не пользуется. */
   function releaseUnused() {
-    const used = new Set([left.value.sessionId, right.value.sessionId]);
+    // Соединение, под которым открыт root-канал, занято, хотя панель держит id канала.
+    const used = new Set([
+      left.value.sessionId,
+      left.value.rootParent,
+      right.value.sessionId,
+      right.value.rootParent,
+    ]);
     for (const [hostId, sessionId] of owned) {
       if (!used.has(sessionId)) {
         owned.delete(hostId);
@@ -142,6 +182,7 @@ export const useFilesStore = defineStore("files", () => {
 
   async function setSource(side: Side, source: Source | null) {
     const p = pane(side);
+    if (p.root && p.sessionId) void sftpApi.close(p.sessionId).catch(() => undefined);
     Object.assign(p, emptyPane(), { source });
     if (!source) {
       releaseUnused();
@@ -187,10 +228,47 @@ export const useFilesStore = defineStore("files", () => {
       p.path = res.path;
       p.selected = null;
       p.picked = [];
+      p.added = [];
     } catch (e) {
       p.error = errorText(e);
     } finally {
       p.loading = false;
+    }
+  }
+
+  /**
+   * Перечитать ту же папку на месте: список не пропадает под «загрузкой»,
+   * прокрутка и выделение остаются, а новые записи попадают в `added`.
+   * Папка ещё не открыта — обычное открытие.
+   */
+  async function reload(side: Side) {
+    const p = pane(side);
+    if (!p.source) return;
+    if (!p.path) return open(side);
+    try {
+      const res = await list(p, p.path);
+      if (res.path !== p.path) {
+        // Папку подменили (например, ссылку): это уже переход, а не обновление.
+        p.entries = res.entries;
+        p.path = res.path;
+        p.selected = null;
+        p.picked = [];
+        p.added = [];
+        p.error = null;
+        return;
+      }
+      const added = addedPaths(p.entries, res.entries);
+      const kept = carrySelection(res.entries, p.picked, p.selected);
+      p.entries = res.entries;
+      p.picked = kept.picked;
+      p.selected = kept.anchor;
+      p.error = null;
+      if (added.length) {
+        p.added = added;
+        p.addedSeq += 1;
+      }
+    } catch (e) {
+      p.error = errorText(e);
     }
   }
 
@@ -216,7 +294,44 @@ export const useFilesStore = defineStore("files", () => {
     }
   }
 
-  const refresh = (side: Side) => open(side, pane(side).path || undefined);
+  const refresh = (side: Side) => reload(side);
+
+  /**
+   * Перейти к файлам от имени root (#262). Остаёмся в той же папке; если sudo
+   * просит пароль — передайте его, он нигде не сохраняется. `false` — не
+   * вышло, причина в `opError`.
+   */
+  async function openAsRoot(side: Side, password?: string): Promise<boolean> {
+    const p = pane(side);
+    if (p.source?.kind !== "host" || !p.sessionId || p.root) return false;
+    p.opError = null;
+    p.needsRootPassword = false;
+    const parent = p.sessionId;
+    try {
+      const id = await sftpApi.rootOpen(parent, password);
+      p.rootParent = parent;
+      p.sessionId = id;
+      p.root = true;
+    } catch (e) {
+      p.needsRootPassword = codeOf(e) === ROOT_PASSWORD_REQUIRED;
+      p.opError = errorText(e);
+      return false;
+    }
+    await open(side, p.path || undefined);
+    return true;
+  }
+
+  /** Вернуться к файлам обычного пользователя. */
+  async function leaveRoot(side: Side) {
+    const p = pane(side);
+    if (!p.root || !p.rootParent) return;
+    const rootId = p.sessionId;
+    p.sessionId = p.rootParent;
+    p.rootParent = null;
+    p.root = false;
+    if (rootId) void sftpApi.close(rootId).catch(() => undefined);
+    await open(side, p.path || undefined);
+  }
 
   async function up(side: Side) {
     const p = pane(side);
@@ -269,6 +384,68 @@ export const useFilesStore = defineStore("files", () => {
         ? localFsApi.remove(entry.path, isDir)
         : sftpApi.remove(p.sessionId!, entry.path, isDir);
     });
+
+  /** Предпросмотр файла без скачивания (#263). Ошибка — в `opError`, результат `null`. */
+  async function preview(side: Side, entry: FileEntry): Promise<Preview | null> {
+    const p = pane(side);
+    p.opError = null;
+    try {
+      return p.source?.kind === "local"
+        ? await localFsApi.preview(entry.path)
+        : await sftpApi.preview(p.sessionId!, entry.path);
+    } catch (e) {
+      p.opError = errorText(e);
+      return null;
+    }
+  }
+
+  /** Свойства записи для окна «Свойства» (#131). Ошибка — в `opError`, результат `null`. */
+  async function props(side: Side, entry: FileEntry): Promise<FileProps | null> {
+    const p = pane(side);
+    p.opError = null;
+    try {
+      return p.source?.kind === "local"
+        ? await localFsApi.stat(entry.path)
+        : await sftpApi.stat(p.sessionId!, entry.path);
+    } catch (e) {
+      p.opError = errorText(e);
+      return null;
+    }
+  }
+
+  /** Сменить права записи (`mode` 0..0o7777) и обновить список: `false` — не вышло. */
+  const chmod = (side: Side, entry: FileEntry, mode: number) =>
+    edit(side, () => {
+      const p = pane(side);
+      return p.source?.kind === "local"
+        ? localFsApi.chmod(entry.path, mode)
+        : sftpApi.chmod(p.sessionId!, entry.path, mode);
+    });
+
+  /** Что внутри папки — для подтверждения удаления (#127). */
+  function treeStat(side: Side, entry: FileEntry): Promise<TreeStat> {
+    const p = pane(side);
+    return p.source?.kind === "local"
+      ? localFsApi.treeStat(entry.path)
+      : sftpApi.treeStat(p.sessionId!, entry.path);
+  }
+
+  /**
+   * Удалить папку со всем содержимым и обновить список — и после остановки
+   * или ошибки тоже: часть уже удалена, и список должен это показать.
+   */
+  async function removeTree(side: Side, entry: FileEntry, opId: string): Promise<RemoveReport> {
+    const p = pane(side);
+    p.error = null;
+    p.opError = null;
+    try {
+      return p.source?.kind === "local"
+        ? await localFsApi.removeTree(entry.path, opId)
+        : await sftpApi.removeTree(p.sessionId!, entry.path, opId);
+    } finally {
+      await refresh(side);
+    }
+  }
 
   const endpoint = (p: Pane): TreeEndpoint =>
     p.source?.kind === "local" ? { kind: "local" } : { kind: "remote", sessionId: p.sessionId! };
@@ -356,10 +533,17 @@ export const useFilesStore = defineStore("files", () => {
     enter,
     refresh,
     refreshBoth,
+    openAsRoot,
+    leaveRoot,
     up,
     mkdir,
     rename,
     remove,
+    treeStat,
+    removeTree,
+    preview,
+    props,
+    chmod,
     canTransfer,
     transfer,
     pick,

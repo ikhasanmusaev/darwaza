@@ -103,6 +103,49 @@ test.describe("S25 — подтверждение планов агента", ()
     await expect(steps).toContainText("systemctl reload nginx");
   });
 
+  test("в окне видно имя сессии агента, а без имени — «noma'lum» из локали, не русская заглушка", async ({ page }) => {
+    const state = freshState();
+    await mockTauriInvoke(page, makeHandlers(state));
+    await page.goto("/hosts");
+
+    await emitTauriEvent(page, "agent://plan", { ...PLAN, agent: "darwaza-cyber" });
+    await expect(page.getByTestId("agent-plan-dialog")).toContainText("darwaza-cyber (claude-mcp)");
+    await page.getByTestId("agent-plan-reject").click();
+
+    // Ни имени, ни клиента, ни сессии: пустые строки от Rust.
+    await emitTauriEvent(page, "agent://plan", {
+      ...PLAN,
+      id: "plan-9",
+      agent: "",
+      client: "",
+      session: "",
+    });
+    const dialog = page.getByTestId("agent-plan-dialog");
+    await expect(dialog).toContainText("noma'lum");
+    await expect(dialog).not.toContainText("неизвестный клиент");
+  });
+
+  test("план, пришедший пока окно ещё спрашивает очередь, не теряется", async ({ page }) => {
+    // Раньше окно сначала спрашивало ожидающие планы и только потом
+    // подписывалось на события: план, пришедший в этот промежуток, не попадал
+    // никуда и висел невидимым до конца ожидания.
+    const state = freshState();
+    const handlers = makeHandlers(state);
+    handlers.agent_plans_pending = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      return [];
+    }) as any;
+    await mockTauriInvoke(page, handlers);
+    await page.goto("/hosts");
+
+    await emitTauriEvent(page, "agent://plan", PLAN);
+
+    await expect(page.getByTestId("agent-plan-dialog")).toBeVisible();
+    // И после того, как запрос очереди вернул пустой список, план остаётся.
+    await page.waitForTimeout(1200);
+    await expect(page.getByTestId("agent-plan-dialog")).toBeVisible();
+  });
+
   test("подтверждение доходит до ожидающего агента", async ({ page }) => {
     const state = freshState();
     await mockTauriInvoke(page, makeHandlers(state));
@@ -246,8 +289,94 @@ test.describe("S25 — подтверждение планов агента", ()
 
     await expect(page.getByTestId("agent-plan-gone")).toContainText("Muddati tugadi");
     await expect(page.getByTestId("agent-plan-approve")).toBeDisabled();
+    // С клавиатуры: фокус на единственной действующей кнопке.
+    await expect(page.getByTestId("agent-plan-dismiss")).toBeFocused();
     await page.getByTestId("agent-plan-dismiss").click();
     await expect(page.getByTestId("agent-plan-dialog")).toHaveCount(0);
     expect(state.approved).toEqual([]);
+  });
+
+  test("агент отключился при открытом окне: причина видна, подтвердить нельзя, Enter закрывает карточку", async ({ page }) => {
+    const state = freshState();
+    await mockTauriInvoke(page, makeHandlers(state));
+    await page.goto("/hosts");
+    await emitTauriEvent(page, "agent://plan", { ...PLAN, id: "plan-left", expiresAt: Date.now() + 60_000 });
+    await expect(page.getByTestId("agent-plan-reject")).toBeFocused();
+
+    await emitTauriEvent(page, "agent://plan_gone", { id: "plan-left", reason: "cancelled" });
+    await expect(page.getByTestId("agent-plan-gone")).toBeVisible();
+    await expect(page.getByTestId("agent-plan-approve")).toBeDisabled();
+    await expect(page.getByTestId("agent-plan-dismiss")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("agent-plan-dialog")).toHaveCount(0);
+    expect(state.approved).toEqual([]);
+  });
+
+  test("команды и разница читаются в порядке выполнения: письмо справа налево не переставляет знаки", async ({ page }) => {
+    const state = freshState();
+    await mockTauriInvoke(page, makeHandlers(state));
+    await page.goto("/hosts");
+    await emitTauriEvent(page, "agent://plan", {
+      ...PLAN,
+      id: "plan-bidi",
+      intent: "שלום: проверка",
+      steps: [
+        { kind: "run", title: "rm -rf /srv/\u05d0\u05d1\u05d2 && echo ok" },
+        { kind: "edit", title: "/etc/app.conf", diff: [{ kind: "added", text: "name = \u0627\u0644\u0639 # x" }] },
+      ],
+    });
+
+    const bidi = (testId: string) =>
+      page.getByTestId(testId).first().evaluate((el) => {
+        const style = getComputedStyle(el);
+        return { direction: style.direction, bidi: style.unicodeBidi, dir: el.getAttribute("dir") };
+      });
+    expect(await bidi("agent-plan-step-title")).toEqual({ direction: "ltr", bidi: "bidi-override", dir: "ltr" });
+    const line = await page
+      .getByTestId("agent-plan-diff")
+      .locator("div")
+      .first()
+      .evaluate((el) => ({ direction: getComputedStyle(el).direction, bidi: getComputedStyle(el).unicodeBidi }));
+    expect(line).toEqual({ direction: "ltr", bidi: "bidi-override" });
+    // Пояснение — обычный текст: направление по содержимому, но изолированно.
+    const intent = await bidi("agent-plan-intent");
+    expect(intent.dir).toBe("auto");
+    expect(intent.bidi).toBe("isolate");
+  });
+
+  test("имя агента и путь в причине запрета изолированы: чужой текст не переставляет соседние слова", async ({ page }) => {
+    const state = freshState();
+    await mockTauriInvoke(page, makeHandlers(state));
+    await page.goto("/hosts");
+    await emitTauriEvent(page, "agent://plan", {
+      ...PLAN,
+      id: "plan-names",
+      agent: "\u05d0\u05d1\u05d2",
+      client: "claude-mcp",
+      session: "s-1",
+      steps: [
+        {
+          kind: "blocked",
+          title: "tee /etc/sudoers",
+          blockedReason: "запасной текст ядра",
+          blockedCode: "protected_path",
+          blockedArg: "/etc/\u05d0\u05d1/sudoers",
+        },
+      ],
+    });
+
+    // Имя, клиент и сессия — каждое в своём <bdi>; слова локали вокруг — нет.
+    const caller = page.getByTestId("agent-plan-caller");
+    await expect(caller.locator("bdi")).toHaveText(["\u05d0\u05d1\u05d2", "claude-mcp", "s-1"]);
+    await expect(caller).toContainText("(claude-mcp)");
+
+    const reason = page.getByTestId("agent-plan-blocked-reason");
+    await expect(reason).toHaveAttribute("dir", "auto");
+    expect(await reason.evaluate((el) => getComputedStyle(el).unicodeBidi)).toBe("isolate");
+    const path = reason.locator("bdi");
+    await expect(path).toHaveText("/etc/\u05d0\u05d1/sudoers");
+    await expect(path).toHaveAttribute("dir", "ltr");
+    // Перевод по коду, а не запасной текст ядра.
+    await expect(reason).not.toContainText("запасной текст ядра");
   });
 });

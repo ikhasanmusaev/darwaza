@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { sftpApi, type SftpEntry } from "../api/sftp";
+import type { RemoveReport, TreeStat } from "../api/transfers";
 import { useSettingsStore } from "./settings";
 
 function errMessage(e: unknown): string {
@@ -119,6 +120,20 @@ export const useSftpStore = defineStore("sftp", () => {
     await refresh(sessionId);
   }
 
+  /** Что внутри папки — для подтверждения удаления (#127). */
+  function treeStat(sessionId: string, path: string): Promise<TreeStat> {
+    return sftpApi.treeStat(sessionId, path);
+  }
+
+  /** Удалить папку со всем содержимым; список обновляется и после остановки или ошибки. */
+  async function removeTree(sessionId: string, path: string, opId: string): Promise<RemoveReport> {
+    try {
+      return await sftpApi.removeTree(sessionId, path, opId);
+    } finally {
+      await refresh(sessionId);
+    }
+  }
+
   async function rename(
     sessionId: string,
     from: string,
@@ -164,6 +179,8 @@ export const useSftpStore = defineStore("sftp", () => {
     goUp,
     mkdir,
     remove,
+    treeStat,
+    removeTree,
     rename,
     download,
     upload,

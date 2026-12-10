@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   AlertDialogRoot,
@@ -20,40 +20,72 @@ const busy = ref(false);
 const error = ref<string | null>(null);
 const rejectButton = ref<HTMLButtonElement | null>(null);
 
+/**
+ * Кнопка доверия неактивна первые мгновения после появления КАЖДОГО запроса.
+ *
+ * Запросы из очереди приходят в то же окно, кнопка «Доверять» стоит на том же
+ * месте: второй щелчок двойного нажатия иначе доверил бы ключ другого сервера.
+ * Фокус на «Отключиться» защищает только клавиатуру. «Отключиться» активна сразу.
+ */
+const ACCEPT_DELAY_MS = 700;
+const acceptLocked = ref(true);
+let acceptTimer: ReturnType<typeof setTimeout> | undefined;
+
 watch(
   () => store.activePrompt?.sessionId,
-  async () => {
+  async (sessionId) => {
     error.value = null;
     busy.value = false;
+    clearTimeout(acceptTimer);
+    acceptLocked.value = true;
+    if (sessionId === undefined) return;
+    acceptTimer = setTimeout(() => {
+      acceptLocked.value = false;
+    }, ACCEPT_DELAY_MS);
+    // Следующий запрос из очереди приходит в уже открытое окно: фокус мог
+    // остаться на «Доверять» от предыдущего, а Enter подтвердил бы чужой ключ.
     await nextTick();
-    if (store.activePrompt?.kind === "changed") rejectButton.value?.focus();
+    rejectButton.value?.focus();
   },
+  { immediate: true },
 );
+onBeforeUnmount(() => clearTimeout(acceptTimer));
 
-async function accept() {
-  if (!store.activePrompt) return;
+/**
+ * При открытии фокус всегда на «Отключиться» — и для нового ключа, и для
+ * сменившегося: случайный Enter не должен означать «доверяю».
+ */
+function focusReject(event: Event) {
+  event.preventDefault();
+  rejectButton.value?.focus();
+}
+
+/**
+ * Ответ на запрос может вернуться, когда в окне уже следующий: его состояние
+ * (занятость, ошибку) чужим ответом не трогаем.
+ */
+async function answer(action: typeof store.accept) {
+  const sessionId = store.activePrompt?.sessionId;
+  if (sessionId === undefined) return;
   busy.value = true;
   error.value = null;
   try {
-    await store.accept(store.activePrompt.sessionId);
+    await action(sessionId);
   } catch (e) {
-    error.value = errorText(e);
+    if (store.activePrompt?.sessionId === sessionId) error.value = errorText(e);
   } finally {
-    busy.value = false;
+    if (store.activePrompt?.sessionId === sessionId) busy.value = false;
   }
 }
 
-async function reject() {
-  if (!store.activePrompt) return;
-  busy.value = true;
-  error.value = null;
-  try {
-    await store.reject(store.activePrompt.sessionId);
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    busy.value = false;
-  }
+function accept() {
+  if (acceptLocked.value || busy.value) return;
+  void answer((id) => store.accept(id));
+}
+
+function reject() {
+  if (busy.value) return;
+  void answer((id) => store.reject(id));
 }
 </script>
 
@@ -62,7 +94,10 @@ async function reject() {
     <AlertDialogPortal>
       <AlertDialogOverlay class="fixed inset-0 z-40 bg-scrim" />
       <AlertDialogContent
+        data-testid="host-key-dialog"
+        :data-kind="store.activePrompt?.kind"
         class="fixed left-1/2 top-1/2 z-50 max-w-2xl w-[92vw] dialog-center rounded-lg border bg-surface p-6 shadow-2xl focus:outline-none"
+        @open-auto-focus="focusReject"
         :class="store.activePrompt?.kind === 'changed' ? 'border-danger/40' : 'border-edge'"
       >
         <div v-if="store.activePrompt" class="flex flex-col gap-4">
@@ -132,6 +167,7 @@ async function reject() {
                 {{ t("tofu.field.fingerprint") }}
               </span>
               <code
+                data-testid="host-key-fingerprint"
                 class="font-mono text-xs break-all leading-relaxed"
                 :class="
                   store.activePrompt.kind === 'changed' ? 'text-danger-text' : 'text-success-text'
@@ -145,6 +181,7 @@ async function reject() {
                 {{ t("tofu.field.previousFingerprint") }}
               </span>
               <code
+                data-testid="host-key-previous"
                 class="font-mono text-xs break-all leading-relaxed text-on-surface-muted line-through"
               >
                 {{ store.activePrompt.previousFingerprint }}
@@ -165,6 +202,7 @@ async function reject() {
             <button
               ref="rejectButton"
               type="button"
+              data-testid="host-key-reject"
               class="px-4 py-2 text-sm rounded bg-surface-alt hover:bg-surface-card disabled:opacity-60"
               :disabled="busy"
               @click="reject"
@@ -173,13 +211,14 @@ async function reject() {
             </button>
             <button
               type="button"
+              data-testid="host-key-accept"
               class="px-4 py-2 text-sm rounded disabled:opacity-60"
               :class="
                 store.activePrompt.kind === 'changed'
                   ? 'border border-danger/40 bg-transparent text-danger-text hover:bg-danger-soft'
                   : 'bg-accent text-on-accent hover:bg-accent-hover active:bg-accent-active'
               "
-              :disabled="busy"
+              :disabled="busy || acceptLocked"
               @click="accept"
             >
               {{

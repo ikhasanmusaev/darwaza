@@ -159,23 +159,26 @@ impl client::Handler for ClientHandler {
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let key_type = server_public_key.algorithm().as_str().to_string();
 
-        // Сравниваем с записью в known_hosts.
-        let existing = known_hosts::find(&self.db, &self.hostname, &key_type)
+        // Сверяем со всеми принятыми ключами хоста, а не только того же типа:
+        // иначе посредник с ключом другого алгоритма выглядел бы «новым хостом».
+        let verdict = known_hosts::verdict(&self.db, &self.hostname, &key_type, &fingerprint)
             .await
             .map_err(|e| {
                 error!(target: "ssh.tofu", "DB lookup failed: {e}");
                 russh::Error::Inconsistent
             })?;
 
-        match existing {
-            Some(known) if known.fingerprint == fingerprint => {
+        match verdict {
+            known_hosts::Verdict::Known => {
                 info!(target: "ssh.tofu", "session {}: known host key matches", self.session_id);
                 Ok(true)
             }
             other => {
                 let (kind, previous) = match other {
-                    Some(known) => (HostKeyPromptKind::Changed, Some(known.fingerprint)),
-                    None => (HostKeyPromptKind::New, None),
+                    known_hosts::Verdict::Changed { previous } => {
+                        (HostKeyPromptKind::Changed, Some(previous))
+                    }
+                    _ => (HostKeyPromptKind::New, None),
                 };
                 info!(target: "ssh.tofu", "session {}: TOFU prompt needed, kind={:?}", self.session_id, kind);
 
@@ -1085,6 +1088,32 @@ async fn open_sftp_channel(
     Ok(channel)
 }
 
+/// Канал с `sftp-server` под `sudo` (#262). Команду строит вызывающий; здесь
+/// только открытие и, если нужен пароль, его единственная строка в stdin.
+async fn open_root_sftp_channel(
+    session: &Handle<ClientHandler>,
+    command: &str,
+    password: Option<crate::ssh::session::SudoPassword>,
+) -> Result<russh::Channel<client::Msg>, String> {
+    let channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("root sftp channel open failed: {e}"))?;
+    // Без PTY: по каналу пойдёт двоичный протокол, и терминал его испортил бы.
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|e| format!("root sftp exec failed: {e}"))?;
+    if let Some(password) = password {
+        let line = password.stdin_line();
+        channel
+            .data(&line[..])
+            .await
+            .map_err(|e| format!("root sftp password send failed: {e}"))?;
+    }
+    Ok(channel)
+}
+
 /// Окружение сессии: всё, что нужно `run_session` от приложения.
 /// Отдельной структурой, чтобы список аргументов не разрастался.
 struct SessionEnv {
@@ -1385,6 +1414,22 @@ async fn run_session(
                             }
                             // Ошибку получателя игнорируем: вызывающая команда могла
                             // отвалиться по таймауту — сессию это ронять не должно.
+                            let _ = responder.send(result);
+                        });
+                    }
+                    Some(SessionCmd::OpenRootSftp {
+                        command,
+                        password,
+                        responder,
+                    }) => {
+                        let session = session.clone();
+                        requests.spawn(async move {
+                            let result =
+                                open_root_sftp_channel(&*session.read().await, &command, password)
+                                    .await;
+                            if let Err(e) = &result {
+                                warn!(target: "sftp", "session {session_id}: open root sftp failed: {e}");
+                            }
                             let _ = responder.send(result);
                         });
                     }

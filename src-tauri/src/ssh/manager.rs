@@ -34,6 +34,11 @@ pub struct SshManager {
     /// браузер дёргает операции пачками. `Arc`, потому что все методы
     /// `SftpSession` берут `&self` и её можно держать за пределами локов.
     sftp: Arc<Mutex<HashMap<Uuid, Arc<SftpSession>>>>,
+    /// Каналы с файлами root (#262): id канала → id сессии, поверх которой он
+    /// открыт. Канал живёт в том же кеше `sftp` под своим id, и без этой связи
+    /// закрытие сессии его не находило: запись с правами root оставалась в
+    /// кеше (ревью 2026-12-04, R1).
+    root_parents: Arc<Mutex<HashMap<Uuid, Uuid>>>,
 }
 
 impl SshManager {
@@ -58,7 +63,49 @@ impl SshManager {
         // SFTP-подсистема живёт поверх той же SSH-сессии: раз сессии нет,
         // держать её бессмысленно — иначе следующее подключение к тому же
         // хосту получит из кеша мёртвый канал.
-        self.sftp.lock().await.remove(&id);
+        let mut sftp = self.sftp.lock().await;
+        sftp.remove(&id);
+        // Root-каналы этой сессии умирают вместе с ней.
+        for child in self.forget_root_children(id).await {
+            sftp.remove(&child);
+        }
+    }
+
+    /// Убрать связи root-каналов сессии `parent`, вернуть их id.
+    async fn forget_root_children(&self, parent: Uuid) -> Vec<Uuid> {
+        let mut parents = self.root_parents.lock().await;
+        let children: Vec<Uuid> = parents
+            .iter()
+            .filter(|(_, p)| **p == parent)
+            .map(|(child, _)| *child)
+            .collect();
+        for child in &children {
+            parents.remove(child);
+        }
+        children
+    }
+
+    /// Положить канал с файлами root, открытый поверх сессии `parent`.
+    pub async fn put_root_sftp(&self, parent: Uuid, id: Uuid, sftp: Arc<SftpSession>) {
+        self.root_parents.lock().await.insert(id, parent);
+        self.sftp.lock().await.insert(id, sftp);
+    }
+
+    /// Хост, к которому относится сессия или root-канал поверх неё.
+    pub async fn host_of(&self, id: Uuid) -> Option<i64> {
+        let session = self
+            .root_parents
+            .lock()
+            .await
+            .get(&id)
+            .copied()
+            .unwrap_or(id);
+        self.sessions.read().await.get(&session).map(|h| h.host_id)
+    }
+
+    /// Это канал с файлами root, а не обычная сессия.
+    pub async fn is_root(&self, id: Uuid) -> bool {
+        self.root_parents.lock().await.contains_key(&id)
     }
 
     /// Взять уже открытую SFTP-подсистему сессии, если она есть.
@@ -78,6 +125,7 @@ impl SshManager {
 
     /// Убрать SFTP-подсистему из кеша (например, после ошибки транспорта).
     pub async fn drop_sftp(&self, id: Uuid) -> Option<Arc<SftpSession>> {
+        self.root_parents.lock().await.remove(&id);
         self.sftp.lock().await.remove(&id)
     }
 
@@ -164,4 +212,49 @@ pub struct SessionSnapshot {
     pub session_id: Uuid,
     pub host_id: i64,
     pub status: SessionStatus,
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    use crate::ssh::session::SessionStatus;
+
+    async fn with_session(host_id: i64) -> (SshManager, Uuid) {
+        let manager = SshManager::new();
+        let id = Uuid::new_v4();
+        let (cmd_tx, _rx) = tokio::sync::mpsc::channel(1);
+        manager
+            .insert(
+                id,
+                SessionHandle {
+                    host_id,
+                    files_only: true,
+                    status: SessionStatus::Connected,
+                    cmd_tx,
+                },
+            )
+            .await;
+        (manager, id)
+    }
+
+    /// Root-канал относится к хосту своей сессии и уходит вместе с ней
+    /// (ревью 2026-12-04, R1).
+    #[tokio::test]
+    async fn a_root_channel_belongs_to_its_session_and_dies_with_it() {
+        let (manager, parent) = with_session(7).await;
+        let root = Uuid::new_v4();
+        manager.root_parents.lock().await.insert(root, parent);
+
+        assert_eq!(manager.host_of(root).await, Some(7));
+        assert_eq!(manager.host_of(parent).await, Some(7));
+        assert!(manager.is_root(root).await);
+        assert!(!manager.is_root(parent).await);
+
+        manager.remove(parent).await;
+        assert!(
+            !manager.is_root(root).await,
+            "связь root-канала пережила сессию"
+        );
+        assert_eq!(manager.host_of(root).await, None);
+    }
 }

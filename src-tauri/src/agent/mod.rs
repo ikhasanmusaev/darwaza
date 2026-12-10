@@ -15,6 +15,7 @@ pub mod diff;
 pub mod safety;
 pub mod tools;
 pub mod transfer;
+pub mod trust;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -155,6 +156,46 @@ pub fn token_matches(expected: &str, provided: &str) -> bool {
 mod gone_tests {
     use super::*;
 
+    /// Невидимое в плане становится видимым: человек подтверждает то, что
+    /// выполнится (A5).
+    #[test]
+    fn invisible_characters_in_a_plan_are_shown() {
+        assert_eq!(visible("ls /tmp"), "ls /tmp");
+        assert_eq!(visible("имя\n\tотступ"), "имя\n\tотступ");
+        assert_eq!(visible("rm \u{202E}fdp"), "rm ⟨U+202E⟩fdp");
+        assert_eq!(
+            visible("a\u{200B}b\u{00A0}c\r"),
+            "a⟨U+200B⟩b⟨U+00A0⟩c⟨U+000D⟩"
+        );
+        assert_eq!(visible("\u{1b}[2K"), "⟨U+001B⟩[2K");
+
+        let steps = vec![
+            PlanStep::run("rm /srv\u{00A0}/x"),
+            PlanStep::edit("записать /etc/\u{200D}a", diff::diff("a\n", "a\u{2066}\n")),
+        ];
+        let plan = PendingPlan::new(1, "web", "за\u{202E}чем", steps).for_display();
+        assert_eq!(plan.intent, "за⟨U+202E⟩чем");
+        assert_eq!(plan.steps[0].title, "rm /srv⟨U+00A0⟩/x");
+        assert_eq!(plan.steps[1].title, "записать /etc/⟨U+200D⟩a");
+        assert!(plan.steps[1]
+            .diff
+            .as_ref()
+            .unwrap()
+            .contains(&diff::DiffLine::Added {
+                text: "a⟨U+2066⟩".into()
+            }));
+    }
+
+    /// Длинное пояснение не вытесняет шаги из окна, а шаги не усекаются.
+    #[test]
+    fn a_long_intent_is_cut_but_steps_are_not() {
+        let long = "я".repeat(5000);
+        let plan = PendingPlan::new(1, "web", long.clone(), vec![PlanStep::run(long.clone())])
+            .for_display();
+        assert_eq!(plan.intent.chars().count(), INTENT_MAX_CHARS + 1);
+        assert_eq!(plan.steps[0].title, long);
+    }
+
     fn plan(id: &str) -> PendingPlan {
         let mut p = PendingPlan::new(1, "web", "проверка", Vec::new());
         p.id = id.into();
@@ -216,6 +257,95 @@ mod tests {
         async fn handle(&self, method: &str, _params: serde_json::Value) -> AgentResponse {
             AgentResponse::ok(serde_json::json!({ "echo": method }))
         }
+    }
+
+    /// Обработчик, который возвращает, кого он видит в `CALLER`.
+    struct WhoAsked;
+
+    #[async_trait::async_trait]
+    impl AgentHandler for WhoAsked {
+        async fn handle(&self, _method: &str, _params: serde_json::Value) -> AgentResponse {
+            let caller = CALLER.try_with(Clone::clone).unwrap_or_default();
+            AgentResponse::ok(serde_json::json!({
+                "client": caller.client,
+                "agent": caller.agent,
+                "session": caller.session,
+            }))
+        }
+    }
+
+    /// Имя сессии, клиент и сессия доходят от запроса до обработчика, а без них
+    /// остаются пустыми — слово «неизвестно» пишет окно на языке интерфейса.
+    #[tokio::test]
+    async fn the_caller_reaches_the_handler_and_stays_empty_when_unnamed() {
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_connection(server, Arc::new(WhoAsked), "tok".into()));
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+
+        write
+            .write_all(
+                b"{\"token\":\"tok\",\"method\":\"hosts.plan\",\"client\":\"claude-code\",\"agent\":\"darwaza-cyber\",\"session\":\"47f12-767f\"}\n\
+                  {\"token\":\"tok\",\"method\":\"hosts.plan\"}\n",
+            )
+            .await
+            .unwrap();
+
+        let named: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(named["result"]["client"], "claude-code");
+        assert_eq!(named["result"]["agent"], "darwaza-cyber");
+        assert_eq!(named["result"]["session"], "47f12-767f");
+
+        let anonymous: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(anonymous["result"]["client"], "");
+        assert_eq!(anonymous["result"]["session"], "");
+
+        // Оба конца закрываем: без `lines` сервер не увидит конец потока.
+        drop(write);
+        drop(lines);
+        task.await.unwrap().unwrap();
+    }
+
+    /// Ждёт ухода агента, как ожидание решения по плану, и потом «доделывает».
+    struct WaitsForLeave(tokio::sync::mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl AgentHandler for WaitsForLeave {
+        async fn handle(&self, _method: &str, _params: serde_json::Value) -> AgentResponse {
+            self.0.send("started").unwrap();
+            caller_left().await;
+            // Обработчик обязан пережить уход: обрыв подтверждённого плана на
+            // полпути хуже, чем его завершение без зрителя.
+            tokio::task::yield_now().await;
+            self.0.send("finished").unwrap();
+            AgentResponse::ok(serde_json::Value::Null)
+        }
+    }
+
+    /// Агент закрыл соединение — ожидание узнаёт об этом, а обработчик не
+    /// обрывается (A6).
+    #[tokio::test]
+    async fn a_waiting_handler_learns_that_the_agent_left() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_connection(
+            server,
+            Arc::new(WaitsForLeave(tx)),
+            "tok".into(),
+        ));
+        client
+            .write_all(b"{\"token\":\"tok\",\"method\":\"hosts.plan\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await, Some("started"));
+        drop(client);
+
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(done.expect("уход агента не замечен"), Some("finished"));
+        // Писать ответ уже некуда — ошибка записи здесь нормальна.
+        let _ = task.await.unwrap();
     }
 
     /// Обмен по любому потоку байтов, а не только по unix-сокету: на нём же
@@ -303,6 +433,10 @@ pub struct AgentRequest {
     /// проверить нечем — поэтому только для показа, решений на нём не строим.
     #[serde(default)]
     pub client: Option<String>,
+    /// Имя сессии агента (`darwaza-cyber`): так человек отличает параллельные
+    /// сессии. Тоже со слов самого агента, только для показа.
+    #[serde(default)]
+    pub agent: Option<String>,
     /// Идентификатор сессии агента, одинаковый у всех её запросов.
     #[serde(default)]
     pub session: Option<String>,
@@ -581,6 +715,9 @@ fn restrict_socket(_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Сколько запросов одного соединения ждут, пока выполняется текущий.
+const MAX_QUEUED: usize = 16;
+
 /// Обслужить одно соединение. Не знает, что под ним — сокет unix или канал
 /// Windows: нужен только поток байтов.
 async fn serve_connection<S>(
@@ -594,16 +731,51 @@ where
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
 
-    while let Some(line) = lines.next_line().await? {
+    // Пока обработчик занят, соединение продолжаем читать: только так видно,
+    // что агент ушёл (A6). Пришедшие за это время запросы ждут здесь.
+    let mut queued = std::collections::VecDeque::new();
+    let (left_tx, left_rx) = tokio::sync::watch::channel(false);
+    let mut open = true;
+
+    loop {
+        let line = match queued.pop_front() {
+            Some(line) => line,
+            None if !open => break,
+            None => match lines.next_line().await? {
+                Some(line) => line,
+                None => break,
+            },
+        };
         if line.trim().is_empty() {
             continue;
         }
         let response = match authorize(&token, &line) {
             Ok(request) => {
                 let caller = Caller::from_request(&request);
-                CALLER
-                    .scope(caller, handler.handle(&request.method, request.params))
-                    .await
+                let work = CALLER.scope(
+                    caller,
+                    CALLER_LEFT.scope(
+                        left_rx.clone(),
+                        handler.handle(&request.method, request.params),
+                    ),
+                );
+                tokio::pin!(work);
+                loop {
+                    tokio::select! {
+                        response = &mut work => break response,
+                        next = lines.next_line(), if open && queued.len() < MAX_QUEUED => match next {
+                            Ok(Some(line)) => queued.push_back(line),
+                            // Обработчик не обрываем: подтверждённый план,
+                            // брошенный на полпути, хуже выполненного без
+                            // зрителя. Отменяется только ожидание решения.
+                            Ok(None) | Err(_) => {
+                                open = false;
+                                queued.clear();
+                                let _ = left_tx.send(true);
+                            }
+                        },
+                    }
+                }
             }
             Err(refusal) => refusal,
         };
@@ -627,15 +799,25 @@ use tokio::sync::{oneshot, Mutex};
 #[derive(Debug, Clone, Default)]
 pub struct Caller {
     pub client: String,
+    pub agent: String,
     pub session: String,
 }
 
 impl Caller {
     pub fn from_request(request: &AgentRequest) -> Self {
-        Self {
-            client: shown(request.client.as_deref(), "неизвестный клиент"),
-            session: shown(request.session.as_deref(), "—"),
+        // Пустая строка, а не заглушка: слово «неизвестно» говорит окно на
+        // языке интерфейса, а Rust подставил бы русское посреди узбекского.
+        let caller = Self {
+            client: shown(request.client.as_deref()),
+            agent: shown(request.agent.as_deref()),
+            session: shown(request.session.as_deref()),
+        };
+        if caller.session.is_empty() {
+            // Агент (`darwaza-mcp`) всегда присылает сессию: пусто здесь значит,
+            // что запрос пришёл не от него или поле потерялось по дороге.
+            tracing::warn!(target: "agent", "запрос агента без сессии и клиента");
         }
+        caller
     }
 }
 
@@ -644,10 +826,19 @@ impl Caller {
 /// зеркально), `Zl` и `Zp` (разделители строк и абзацев).
 ///
 /// `char::is_control` — это только `Cc`, и всё перечисленное проходит мимо него.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     matches!(
         c as u32,
         0x00AD
+            | 0x034F
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180D
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFFA0
+            | 0xE0100..=0xE01EF
             | 0x0600..=0x0605
             | 0x061C
             | 0x06DD
@@ -668,22 +859,40 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Текст от агента — в окно подтверждения, невидимое сделать видимым (A5).
+///
+/// Не вырезаем, а показываем `⟨U+202E⟩`: команда с таким символом выполнится
+/// вместе с ним, и человек должен видеть, что он там есть. Пробелы, кроме
+/// обычного, тоже: `rm -rf /srv<NBSP>/x` выглядит как два пути, а это один.
+/// Перевод строки и табуляция остаются — окно показывает их как есть.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let plain = matches!(c, ' ' | '\n' | '\t');
+        if !plain && (c.is_control() || c.is_whitespace() || is_invisible(c)) {
+            out.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Длиннее этого пояснение агента не показываем: оно стоит над шагами и
+/// вытеснило бы из окна то, что подтверждается.
+const INTENT_MAX_CHARS: usize = 1000;
+
 /// Строка от агента — в окно человеку. Режем длину и убираем управляющие
 /// символы: имя клиента выводится рядом с кнопкой «подтвердить», и длинная
 /// или многострочная подпись могла бы вытеснить из вида то, что подтверждается.
-fn shown(raw: Option<&str>, fallback: &str) -> String {
+fn shown(raw: Option<&str>) -> String {
     let cleaned: String = raw
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(64)
         .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        fallback.to_string()
-    } else {
-        cleaned.to_string()
-    }
+    cleaned.trim().to_string()
 }
 
 tokio::task_local! {
@@ -691,6 +900,22 @@ tokio::task_local! {
     /// не параметром: иначе его пришлось бы протаскивать через два десятка
     /// инструментов ради одной строки в окне подтверждения.
     pub static CALLER: Caller;
+
+    /// `true` — агент закрыл соединение, отвечать некому.
+    static CALLER_LEFT: tokio::sync::watch::Receiver<bool>;
+}
+
+/// Дождаться ухода агента (A6). Вне соединения не завершается никогда.
+///
+/// Нужна ожиданию решения: план ушедшего агента подтверждать нельзя — итог
+/// увидеть некому, а остановить его уже не сможет тот, кто его придумал.
+pub async fn caller_left() {
+    if let Ok(mut left) = CALLER_LEFT.try_with(Clone::clone) {
+        if left.wait_for(|gone| *gone).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Вид шага плана. Определяет Rust, интерфейс его не переопределяет.
@@ -812,6 +1037,8 @@ pub struct PendingPlan {
     pub host_user: String,
     /// Как назвался агент и из какой он сессии — со слов агента.
     pub client: String,
+    /// Имя сессии агента; пусто, если не назвалась.
+    pub agent: String,
     pub session: String,
     /// Зачем это делается — словами агента. Человек подтверждает замысел, а
     /// не набор строк, и без объяснения решение принимается вслепую.
@@ -820,6 +1047,21 @@ pub struct PendingPlan {
     /// Когда план будет отклонён сам, Unix-миллисекунды. Ставится в момент
     /// постановки в очередь и совпадает с настоящим сроком ожидания.
     pub expires_at: i64,
+    /// Можно ли пропустить без окна при «доверии на время». Не уходит в окно.
+    /// Удаление ставит `false` само, остальное проверяет `safety::trust_exempt`.
+    #[serde(skip)]
+    pub trustable: bool,
+    /// Места на этом компьютере, которых касается операция. Не уходит в окно.
+    #[serde(skip)]
+    pub local: Vec<LocalUse>,
+}
+
+/// Место на этом компьютере, которое читает или пишет операция агента.
+#[derive(Debug, Clone)]
+pub struct LocalUse {
+    pub path: PathBuf,
+    /// `true` — запись (скачивание), `false` — чтение (загрузка на сервер).
+    pub write: bool,
 }
 
 impl PendingPlan {
@@ -837,11 +1079,37 @@ impl PendingPlan {
             host_address: String::new(),
             host_user: String::new(),
             client: String::new(),
+            agent: String::new(),
             session: String::new(),
             intent: intent.into(),
             steps,
             expires_at: 0,
+            trustable: true,
+            local: Vec::new(),
         }
+    }
+
+    /// Вид для окна: в каждом тексте от агента невидимое сделано видимым.
+    ///
+    /// Только показ. Выполняется то, что прислал агент, — исполнитель берёт
+    /// команды не отсюда.
+    pub fn for_display(mut self) -> Self {
+        let mut intent = visible(&self.intent);
+        if intent.chars().count() > INTENT_MAX_CHARS {
+            intent = intent.chars().take(INTENT_MAX_CHARS).collect();
+            intent.push('…');
+        }
+        self.intent = intent;
+        for step in &mut self.steps {
+            step.title = visible(&step.title);
+            step.blocked_reason = step.blocked_reason.as_deref().map(visible);
+            step.blocked_arg = step.blocked_arg.as_deref().map(visible);
+            for line in step.diff.iter_mut().flatten() {
+                let text = line.text_mut();
+                *text = visible(text);
+            }
+        }
+        self
     }
 }
 
@@ -1109,15 +1377,16 @@ mod plan_tests {
 
     #[test]
     fn the_callers_name_cannot_crowd_out_the_plan() {
-        assert_eq!(shown(None, "неизвестный клиент"), "неизвестный клиент");
-        assert_eq!(shown(Some("  \n "), "—"), "—");
+        // Нет имени — пусто: «неизвестно» подписывает окно на языке интерфейса.
+        assert_eq!(shown(None), "");
+        assert_eq!(shown(Some("  \n ")), "");
         let long = "x".repeat(500);
-        assert_eq!(shown(Some(&long), "—").chars().count(), 64);
-        assert_eq!(shown(Some("claude\nmcp"), "—"), "claudemcp");
+        assert_eq!(shown(Some(&long)).chars().count(), 64);
+        assert_eq!(shown(Some("claude\nmcp")), "claudemcp");
         // Направление текста и разделители строк не проходят: подпись рядом с
         // кнопкой «подтвердить» нельзя отразить зеркально или разорвать.
         assert_eq!(
-            shown(Some("\u{202E}claude\u{2028}mcp\u{200B}"), "—"),
+            shown(Some("\u{202E}claude\u{2028}mcp\u{200B}")),
             "claudemcp"
         );
     }

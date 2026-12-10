@@ -5,7 +5,7 @@
 //! сервер недоступен — ничего не сломалось. Это принцип, а не любезность.
 
 use crate::sync::api::ApiClient;
-use crate::sync::session::Active;
+use crate::sync::session::{Active, EMAIL_KEY};
 use crate::sync::{engine, keys};
 use crate::AppState;
 use serde::Serialize;
@@ -14,7 +14,6 @@ use tracing::{info, warn};
 
 /// Ключи настроек. Адрес сервера и адрес почты — не секреты, им место здесь.
 const ENDPOINT_KEY: &str = "sync.endpoint";
-const EMAIL_KEY: &str = "sync.email";
 
 /// Адрес по умолчанию.
 ///
@@ -73,6 +72,14 @@ async fn account_status(state: &AppState) -> Result<AccountStatus, String> {
 async fn announce(app: &AppHandle, state: &AppState) {
     if let Ok(status) = account_status(state).await {
         let _ = app.emit(SYNC_STATE_EVENT, &status);
+    }
+}
+
+/// Восстановить сохранённый вход (#270) и, если вышло, сообщить окну: оно
+/// иначе показывало бы «не вошли», пока человек не откроет настройки.
+pub(crate) async fn restore_login(app: &AppHandle, state: &AppState) {
+    if state.sync.restore_saved(&state.db, &state.master).await {
+        announce(app, state).await;
     }
 }
 
@@ -149,7 +156,12 @@ where
             .map_err(|e| sync_error_code(&e))?;
         state
             .sync
-            .refreshed(refreshed.access_token.clone(), refreshed.refresh_token)
+            .refreshed(
+                &state.db,
+                &state.master,
+                refreshed.access_token.clone(),
+                refreshed.refresh_token,
+            )
             .await;
         refreshed.access_token
     } else {
@@ -171,7 +183,12 @@ where
                 .map_err(|e| sync_error_code(&e))?;
             state
                 .sync
-                .refreshed(refreshed.access_token.clone(), refreshed.refresh_token)
+                .refreshed(
+                    &state.db,
+                    &state.master,
+                    refreshed.access_token.clone(),
+                    refreshed.refresh_token,
+                )
                 .await;
             call(refreshed.access_token)
                 .await
@@ -241,6 +258,7 @@ pub async fn sync_register(
 
 #[tauri::command]
 pub async fn sync_login(
+    app: AppHandle,
     state: State<'_, AppState>,
     email: String,
     password: String,
@@ -267,15 +285,21 @@ pub async fn sync_login(
 
     state
         .sync
-        .set(Active {
-            email: email.clone(),
-            access_token: session.access_token,
-            refresh_token: session.refresh_token,
-            key,
-            legacy_key,
-        })
+        .set(
+            &state.db,
+            &state.master,
+            Active {
+                email: email.clone(),
+                access_token: session.access_token,
+                refresh_token: session.refresh_token,
+                key,
+                legacy_key,
+            },
+        )
         .await;
     save_setting(&state, EMAIL_KEY, &email).await?;
+    // Другой аккаунт — другой человек за экраном: прежнее доверие не переходит (#307).
+    super::agent::revoke_all_trust(&app, &state);
     info!(target: "sync", "вход выполнен");
     Ok(())
 }
@@ -334,6 +358,7 @@ pub async fn sync_recovery_issue(
 /// ключ на бумаге равносилен паролю и коду вместе, и защищать его надо так же.
 #[tauri::command]
 pub async fn sync_recover(
+    app: AppHandle,
     state: State<'_, AppState>,
     email: String,
     recovery_key: String,
@@ -384,7 +409,8 @@ pub async fn sync_recover(
 
     // Все сессии отозваны, включая здешнюю: пароль сменился, входить заново
     // обязаны все. Забываем вход, чтобы приложение не делало вид, что он есть.
-    state.sync.clear().await;
+    state.sync.clear(&state.db, &state.master).await;
+    super::agent::revoke_all_trust(&app, &state);
     save_setting(&state, EMAIL_KEY, &email).await?;
 
     info!(target: "sync", "доступ восстановлен, выпущен новый ключ");
@@ -392,7 +418,13 @@ pub async fn sync_recover(
 }
 
 #[tauri::command]
-pub async fn sync_logout(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn sync_logout(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    // Доверие снимаем первым: даже если сеть или хранилище подведут ниже, после
+    // «выйти» агент не должен идти без окна (#307).
+    super::agent::revoke_all_trust(&app, &state);
     if let Some(active) = state.sync.current().await {
         if let Ok(api) = client(&endpoint_of(&state).await) {
             // Отказ сервера не должен мешать выйти локально: человек нажал
@@ -403,7 +435,7 @@ pub async fn sync_logout(state: State<'_, AppState>) -> Result<(), String> {
             }
         }
     }
-    state.sync.clear().await;
+    state.sync.clear(&state.db, &state.master).await;
     Ok(())
 }
 
@@ -442,7 +474,12 @@ async fn sync_now_inner(state: &AppState) -> Result<engine::SyncReport, String> 
                         .map_err(|e| format!("{e}"))?;
                     state
                         .sync
-                        .refreshed(refreshed.access_token.clone(), refreshed.refresh_token)
+                        .refreshed(
+                            &state.db,
+                            &state.master,
+                            refreshed.access_token.clone(),
+                            refreshed.refresh_token,
+                        )
                         .await;
                     refreshed.access_token
                 }
