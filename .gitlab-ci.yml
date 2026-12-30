@@ -97,6 +97,8 @@ versions:
     - ./scripts/check-versions.sh ${CI_COMMIT_TAG:-}
     # Сборка описания релиза из трёх языков не должна молча терять язык.
     - ./scripts/test-release-notes.sh
+    # Mac и Windows дописывают себя в выпуск сами: записи не должны теряться.
+    - ./scripts/test-release-add-platform.sh > /dev/null
     # Список чужих лицензий обязан отвечать зависимостям, которые выпускаем.
     - ./scripts/third-party-licenses.py --check
 
@@ -202,105 +204,18 @@ build:linux:
 
 # ------------------------------------------------------- Windows и macOS
 
-# Обе системы собираются ТОЛЬКО на своих машинах. Кросс-сборка из Linux не
-# годится в принципе: Tauri берёт системный вебвью — WebView2 на Windows и
-# WKWebView на macOS, — а его нет в кросс-окружении. Поэтому здесь нужны
-# отдельные раннеры.
-#
-# Раннеры GitLab SaaS для Windows и macOS ПЛАТНЫЕ и включаются владельцем в
-# настройках проекта. Пока они не включены, оба задания просто не запустятся,
-# и Linux-выпуск от этого не пострадает — `allow_failure` ниже ровно об этом.
-#
-# Пока раннеров нет, собрать можно руками на своей машине той же командой
-# `pnpm tauri build`; файлы кладутся в тот же bundle, и общий манифест их
-# подхватит (scripts/release-manifest.sh).
+# Здесь не собираются. Обе системы собирает GitHub (.github/workflows/windows.yml и
+# macos.yml): там машины с ними бесплатные, а для подписи Windows сборка обязана
+# быть открытой. Оба задания запускаются сами, когда publish:github создаёт выпуск,
+# и дописывают свои файлы в releases.json, latest.json и SHA256SUMS.
 
-build:windows:
-  stage: build
-  needs: [versions, test:desktop]
-  rules:
-    - if: $CI_COMMIT_TAG
-  # Windows обязателен: без него assemble и publish:github выпустили бы версию
-  # без установщиков Windows. На 0.3.0-rc1 rustc вышел с кодом 1 без текста
-  # ошибки, а на rc2 те же настройки прошли, поэтому при сбое пробуем ещё раз.
-  allow_failure: false
-  retry: 2
-  timeout: 1h 30m
-  tags:
-    - saas-windows-medium-amd64
-  variables:
-    # MSVC, а не GNU: WebView2 и подписывание работают только с ним.
-    RUSTUP_TOOLCHAIN: 1.101.0-x86_64-pc-windows-msvc
-    # Явные каталоги Rust. Через chocolatey (rustup.install) rustup ложился
-    # неизвестно куда: в профиль другого пользователя, и `rustup` не находился
-    # даже после дописывания $USERPROFILE\.cargo\bin в PATH (rc1, 2026-11-05).
-    RUSTUP_HOME: C:\rust\rustup
-    CARGO_HOME: C:\rust\cargo
-  before_script:
-    - Invoke-WebRequest -Uri https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile rustup-init.exe
-    - .\rustup-init.exe -y --no-modify-path --profile minimal --default-toolchain $env:RUSTUP_TOOLCHAIN
-    - $env:Path = "$env:CARGO_HOME\bin;$env:Path"
-    - rustc --version
-    - |
-      # На образе раннера Node 21, а pnpm 11 на нём падает при запуске
-      # (ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, rc2). Ставим свой Node 22 LTS.
-      Invoke-WebRequest -Uri https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip -OutFile node.zip
-      Expand-Archive node.zip -DestinationPath C:\node
-      $env:Path = "C:\node\node-v22.23.4-win-x64;$env:Path"
-    - node --version
-    - corepack enable
-    - pnpm install --frozen-lockfile
-  script:
-    # Даёт .msi и установщик NSIS (.exe). Оба идут на витрину: msi ставится
-    # политиками в организациях, exe привычнее человеку.
-    #
-    # При `createUpdaterArtifacts: true` сборка без ключа подписи обновлений
-    # падает уже ПОСЛЕ установщиков, с кодом 1. Ключ в CI берётся из переменной
-    # проекта; если её нет — собираем без артефактов обновления отдельным
-    # файлом настроек (без копирования ключа на машину и без правки основной
-    # конфигурации). То же для локальной сборки на Windows:
-    #   pnpm tauri build --config src-tauri/tauri.no-updater.conf.json
-    - |
-      if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-        pnpm tauri build
-      } else {
-        Write-Host "ВНИМАНИЕ: TAURI_SIGNING_PRIVATE_KEY не задан — собираю без артефактов обновления."
-        pnpm tauri build --config src-tauri/tauri.no-updater.conf.json
-      }
-      $code = $LASTEXITCODE
-      if ($code -ne 0) {
-        # rustc умеет выходить без объяснений: место и память покажут причину.
-        Get-PSDrive C | Format-List Used, Free
-        Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize, FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory
-        exit $code
-      }
-  artifacts:
-    name: "darwaza-windows-$CI_COMMIT_TAG"
-    paths:
-      - src-tauri/target/release/bundle/msi/
-      - src-tauri/target/release/bundle/nsis/
-    expire_in: never
-
-# macOS здесь не собирается: у GitLab на бесплатном тарифе Mac-машин нет, а
-# подпись Developer ID и заверение Apple настроены на GitHub
-# (.github/workflows/macos.yml). Тот запускается сам, когда publish:github
-# создаёт выпуск, и дописывает Mac в releases.json, latest.json и SHA256SUMS.
-
-# Сборка выпуска из всех систем в один каталог. Linux и Windows собираются
-# разными заданиями на разных машинах, и без этого шага Windows-установщик
-# оставался бы артефактом своего задания: ни на GitHub, ни в releases.json,
-# ни в контрольных суммах его не было бы.
+# Окончательный набор файлов Linux: пакеты, подпись обновления, списки и описание.
 assemble:release:
   stage: assemble
   image: debian:bookworm-slim
   needs:
     - job: build:linux
       artifacts: true
-    # Если задания нет в пайплайне (раннер выключили), выпуск выходит без
-    # Windows, но об этом сказано громко (см. скрипт).
-    - job: build:windows
-      artifacts: true
-      optional: true
   rules:
     - if: $CI_COMMIT_TAG
   before_script:
@@ -315,14 +230,7 @@ assemble:release:
     - find dist-release -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} merged/ \;
     - |
       if [ -d src-tauri/target/release/bundle ]; then
-        find src-tauri/target/release/bundle -type f \( -name '*.sig' -o -name '*.msi' -o -name '*-setup.exe' \) -exec cp {} merged/ \;
-      fi
-    - |
-      if ! ls merged/*-setup.exe >/dev/null 2>&1; then
-        echo "################################################################"
-        echo "ВНИМАНИЕ: Windows-установщика нет — build:windows не дал результата."
-        echo "Выпуск выйдет только для Linux. Проверьте задание build:windows."
-        echo "################################################################"
+        find src-tauri/target/release/bundle -type f -name '*.sig' -exec cp {} merged/ \;
       fi
     - BUNDLE_DIR=merged ./scripts/release-manifest.sh "$VERSION" "$PUBLIC_BASE" dist-final
     - ./scripts/release-notes.sh "${VERSION%-rc*}" > dist-final/release-notes.md

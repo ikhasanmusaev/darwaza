@@ -1,0 +1,150 @@
+# Сборка Darwaza для Windows: установщики msi и exe, выкладка в выпуск.
+#
+# Собирается здесь, а не в GitLab: у GitHub для открытых репозиториев машины с
+# Windows бесплатные, а подпись SignPath выдают только сборкам, которые видно всем.
+#
+# Когда запускается:
+#   - сам, когда GitLab опубликовал выпуск vX.Y.Z;
+#   - руками (Actions → Windows → Run workflow): метка пустая — проверочная сборка,
+#     файлы только в артефактах задания; метка vX.Y.Z — дописать Windows в выпуск.
+#
+# Секреты (Settings → Secrets and variables → Actions):
+#   TAURI_SIGNING_PRIVATE_KEY           ключ подписи обновлений (тот же, что в GitLab)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  пароль к нему, если он есть
+#
+# Когда появится подпись SignPath: подписывать установщики ДО подписи обновления
+# (.sig). Подпись Windows меняет файл, и прежняя .sig к нему уже не подойдёт.
+name: Windows
+
+on:
+  push:
+    branches: [windows-check]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Метка выпуска vX.Y.Z. Пусто — проверочная сборка без выкладки"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ github.event_name != 'release' || !contains(github.event.release.tag_name, '-rc') }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ env.VERSION }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      BUNDLE: src-tauri/target/release/bundle
+      # MSVC, а не GNU: WebView2 и подписывание работают только с ним. Версия
+      # закреплена: «stable» меняется сам между пробной и настоящей сборкой.
+      RUSTUP_TOOLCHAIN: 1.101.0-x86_64-pc-windows-msvc
+      PYTHONUTF8: "1"
+    steps:
+      # Все прежние выпуски для Windows собраны с CRLF, и суммы миграций в базах
+      # пользователей посчитаны с ним. Собрать с LF — значит не открыть их базы.
+      # Проверяет это шаг «Миграции», здесь — чтобы не зависеть от настроек машины.
+      - name: Переводы строк, как в прежних выпусках
+        run: git config --global core.autocrlf true
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+      - name: Версия и ключ обновлений
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || {
+            echo "::error::Нет секрета TAURI_SIGNING_PRIVATE_KEY: обновиться на такую сборку нельзя."; exit 1; }
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
+            echo "::error::Метка $TAG, а версия в tauri.conf.json — $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: pnpm и Rust
+        run: |
+          corepack enable
+          pnpm --version
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Сборка
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build
+
+      - name: Место и память, если сборка упала
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-PSDrive C | Format-List Used, Free
+          Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize, FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory
+
+      - name: Миграции
+        run: python scripts/check-binary-migrations.py src-tauri/target/release/darwaza.exe crlf
+
+      # Ставим и удаляем так же, как человек: установщик, который собрался, но не
+      # ставится, иначе нашли бы пользователи.
+      - name: Установка и удаление
+        shell: pwsh
+        run: |
+          $setup = "$env:BUNDLE/nsis/Darwaza_${env:VERSION}_x64-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP 'darwaza-check'
+          $p = Start-Process $setup -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Установщик вышел с кодом $($p.ExitCode)" }
+          foreach ($name in 'darwaza.exe', 'darwaza-mcp.exe', 'uninstall.exe') {
+            if (-not (Test-Path (Join-Path $dir $name))) { throw "После установки нет $name" }
+          }
+          $version = (Get-Item (Join-Path $dir 'darwaza.exe')).VersionInfo.ProductVersion
+          if ($version -ne $env:VERSION) { throw "Внутри версия $version, а выпуск $env:VERSION" }
+          $app = Start-Process (Join-Path $dir 'darwaza.exe') -PassThru
+          Start-Sleep -Seconds 15
+          if ($app.HasExited) { throw "Программа закрылась сама, код $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+          Start-Sleep -Seconds 2
+          Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait
+          Write-Host "Ставится, запускается и удаляется: $version"
+
+      - name: Файлы для выпуска
+        run: |
+          mkdir -p out
+          cp "$BUNDLE/msi/Darwaza_${VERSION}_x64_en-US.msi" out/
+          cp "$BUNDLE/nsis/Darwaza_${VERSION}_x64-setup.exe" out/
+          cp "$BUNDLE/nsis/Darwaza_${VERSION}_x64-setup.exe.sig" out/
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwaza-windows-${{ env.VERSION }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    uses: ./.github/workflows/add-to-release.yml
+    with:
+      platform: windows
+      tag: v0.3.0
+      artifact: darwaza-windows-${{ needs.build.outputs.version }}

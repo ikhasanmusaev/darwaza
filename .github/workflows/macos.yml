@@ -1,8 +1,8 @@
 # Сборка Darwaza для macOS: подпись Developer ID, заверение у Apple, выкладка в выпуск.
 #
-# Linux и Windows собирает GitLab (.gitlab-ci.yml) и сам создаёт выпуск здесь, на
-# GitHub. Mac собирается тут: у GitHub для открытых репозиториев есть машины
-# с macOS бесплатно, а у GitLab — только платные.
+# Linux собирает GitLab (.gitlab-ci.yml) и сам создаёт выпуск здесь, на GitHub.
+# Mac и Windows (windows.yml) собираются тут: у GitHub для открытых репозиториев
+# машины с ними бесплатные.
 #
 # Когда запускается:
 #   - сам, когда GitLab опубликовал выпуск vX.Y.Z: собирает код этой метки и
@@ -25,8 +25,8 @@
 name: macOS
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [windows-check]
   workflow_dispatch:
     inputs:
       tag:
@@ -35,7 +35,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: macos-${{ github.event.release.tag_name || inputs.tag || github.ref }}
@@ -47,6 +47,8 @@ jobs:
     if: ${{ github.event_name != 'release' || !contains(github.event.release.tag_name, '-rc') }}
     runs-on: macos-15
     timeout-minutes: 90
+    outputs:
+      version: ${{ env.VERSION }}
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       BUNDLE: src-tauri/target/universal-apple-darwin/release/bundle
@@ -174,20 +176,12 @@ jobs:
           path: out/
           if-no-files-found: error
 
-      - name: Дописать Mac в выпуск
-        if: env.TAG != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Файлы выпуска, которые сделал GitLab. Каких нет — скрипт создаст.
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D out \
-            -p releases.json -p latest.json -p SHA256SUMS || true
-          python3 scripts/release-add-macos.py "$TAG" \
-            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" out
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
-            out/Darwaza_${VERSION}_universal.dmg \
-            out/Darwaza_${VERSION}_universal.app.tar.gz \
-            out/Darwaza_${VERSION}_universal.app.tar.gz.sig \
-            out/releases.json out/latest.json out/SHA256SUMS
-          echo "Готово. releases.json и latest.json с Mac — в выпуске $TAG;"
-          echo "на сервер их кладут так же, как после выпуска Linux (docs/07-release/ci.md, шаг 8)."
+  publish:
+    needs: build
+    permissions:
+      contents: write
+    uses: ./.github/workflows/add-to-release.yml
+    with:
+      platform: macos
+      tag: v0.3.0
+      artifact: darwaza-macos-${{ needs.build.outputs.version }}

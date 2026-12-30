@@ -1,0 +1,60 @@
+# Дописать готовую сборку Mac или Windows в вышедший выпуск.
+#
+# Вызывается из macos.yml и windows.yml. Обе сборки правят одни и те же три файла
+# (releases.json, latest.json, SHA256SUMS), поэтому дописывают по очереди: одна
+# группа на метку. Иначе вторая затёрла бы записи первой.
+name: Дописать в выпуск
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "macos или windows"
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      artifact:
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: release-files-${{ inputs.tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PLATFORM: ${{ inputs.platform }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      # Скрипт берём с той же ветки, что и это задание, а не с метки: так сборку
+      # можно дописать и в выпуск, вышедший до правки скрипта.
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: built
+
+      - name: Дописать и выложить
+        run: |
+          mkdir work
+          # Нет списков выпуска — останавливаемся: новый список потерял бы Linux.
+          gh release download "$TAG" -D work -p releases.json -p latest.json -p SHA256SUMS
+          cp built/* work/
+          python3 scripts/release-add-platform.py "$PLATFORM" "$TAG" \
+            "https://github.com/$GH_REPO/releases/download/$TAG" work
+          # Сначала сборка, потом списки: ссылка не должна появиться раньше файла.
+          echo ПРОБА gh release upload "$TAG" --clobber built/*
+          echo ПРОБА gh release upload "$TAG" --clobber work/releases.json work/latest.json work/SHA256SUMS
+          cat work/releases.json work/SHA256SUMS; python3 -c "import json; print({k: v['url'] for k, v in json.load(open('work/latest.json'))['platforms'].items()})"
+          echo "Готово: $PLATFORM в выпуске $TAG. На сервер списки кладут, когда в них"
+          echo "есть Linux, Windows и Mac (docs/07-release/ci.md)."
