@@ -17,9 +17,19 @@ const files = useFilesStore();
 const hosts = useHostsStore();
 const transfers = useTransfersStore();
 
+/**
+ * Номер сервера — когда экран стоит вкладкой «Файлы» на странице сервера:
+ * правая панель сразу открывается на нём, своего заголовка у экрана нет.
+ */
+const props = defineProps<{ hostId?: number }>();
+
 onMounted(async () => {
   await hosts.ensureLoaded();
   await files.init();
+  if (props.hostId === undefined) return;
+  const right = files.pane("right").source;
+  if (right?.kind === "host" && right.hostId === props.hostId) return;
+  await files.setSource("right", { kind: "host", hostId: props.hostId });
 });
 
 // Передача закончилась — списки могли измениться.
@@ -137,8 +147,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-full flex flex-col min-h-0 p-6" data-testid="sftp-page">
-    <PageHeader :title="t('files.title')" :description="t('files.subtitle')" />
+  <div class="h-full flex flex-col min-h-0" :class="hostId === undefined ? 'p-6' : 'p-4'" data-testid="sftp-page">
+    <PageHeader v-if="hostId === undefined" :title="t('files.title')" :description="t('files.subtitle')" />
     <div class="flex-1 min-h-0 grid grid-cols-2 gap-3">
       <FilePane ref="leftPane" side="left" :os-drop-hover="osDropSide === 'left'" />
       <FilePane ref="rightPane" side="right" :os-drop-hover="osDropSide === 'right'" />

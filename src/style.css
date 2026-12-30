@@ -147,3 +147,12 @@
     transform: translateX(100%);
   }
 }
+
+/* Подсветка места, куда привёл «Показать» из «Что нового», «Возможностей» и Ctrl+K. */
+.spotlight {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 4px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 6px rgb(var(--c-accent) / 0.18);
+  transition: box-shadow 0.3s;
+}

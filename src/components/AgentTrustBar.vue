@@ -5,7 +5,7 @@ import { ShieldAlert, ShieldCheck, X } from "lucide-vue-next";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { useAgentTrustStore } from "../stores/agent_trust";
 import { useHostsStore } from "../stores/hosts";
-import { trustTimeLeft } from "../lib/agentTrustUi";
+import { revokeOwnTrust, trustTimeLeft } from "../lib/agentTrustUi";
 import AgentTrustDialog from "./AgentTrustDialog.vue";
 
 /**
@@ -57,7 +57,7 @@ const nameOf = (id: number) => hosts.hosts.find((h) => h.id === id)?.name ?? `#$
         type="button"
         class="ml-auto shrink-0 inline-flex items-center gap-1 h-6 px-2.5 rounded-r6 border border-warning bg-surface-card text-on-surface font-semibold hover:bg-surface-alt outline-none focus-visible:ring-2 focus-visible:ring-accent"
         data-testid="agent-trust-stop"
-        @click="trust.revoke(item.hostId)"
+        @click="revokeOwnTrust(trust, item.hostId)"
       >
         <X :size="13" />
         {{ t("trust.stop") }}
@@ -73,7 +73,7 @@ const nameOf = (id: number) => hosts.hosts.find((h) => h.id === id)?.name ?? `#$
       <span class="min-w-0 break-words">{{ t("trust.failed", { error: trust.error }) }}</span>
       <button
         type="button"
-        class="ml-auto shrink-0 h-6 px-2.5 rounded-r6 border border-danger/50 bg-surface-card text-on-surface font-semibold hover:bg-surface-alt outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        class="ml-auto shrink-0 h-6 px-2.5 rounded-r6 border border-edge bg-surface-card text-on-surface font-semibold hover:bg-surface-alt outline-none focus-visible:ring-2 focus-visible:ring-accent"
         data-testid="agent-trust-retry"
         @click="retry"
       >

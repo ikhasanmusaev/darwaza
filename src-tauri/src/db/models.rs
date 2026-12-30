@@ -50,7 +50,14 @@ pub struct Host {
     pub agent_notes: Option<String>,
     pub keep_alive_interval: i64,
     pub description: Option<String>,
+    /// Запись сеансов: `inherit` (как в общей настройке), `always`, `never`.
+    pub record_mode: String,
+    /// Последний успешный вход по SSH (терминал или файлы). Только на этом устройстве.
     pub last_connected_at: Option<DateTime<Utc>>,
+    /// ОС сервера из закрытого списка (`host_meta::OS_IDS`) или `None`.
+    pub os_id: Option<String>,
+    /// Аватарка: `None` — «Авто», иначе `gen:<seed>`. Только на этом устройстве.
+    pub avatar: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -183,6 +190,12 @@ pub struct HostInput {
     pub keep_alive_interval: Option<i64>,
     #[serde(default)]
     pub description: Option<String>,
+    /// `inherit` | `always` | `never`; не пришло — прежнее остаётся.
+    #[serde(default)]
+    pub record_mode: Option<String>,
+    /// `gen:<seed>`; пустая строка — вернуть «Авто»; не пришло — прежнее остаётся.
+    #[serde(default)]
+    pub avatar: Option<String>,
     /// Inline password — если задан и identity_id пустой,
     /// backend авто-создаст identity + сохранит пароль в keyring.
     #[serde(default)]

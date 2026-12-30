@@ -13,6 +13,15 @@ export interface DiffLine {
 /** Вид шага. Определяет Rust; контракт — `docs/08-design/desktop/backend-gaps.md`. */
 export type StepKind = "edit" | "check" | "service" | "run" | "blocked" | "skipped";
 
+/** Почему приложение не выполнит команду ни с каким подтверждением. */
+export type BlockedCode =
+  | "protected_path"
+  | "never"
+  | "device_write"
+  | "delete_root"
+  | "secret_read"
+  | "secret_output";
+
 export interface PlanStep {
   kind: StepKind;
   /** Команда или путь — показывать целиком, без усечения. */
@@ -20,9 +29,15 @@ export interface PlanStep {
   /** Только у `blocked`. */
   blockedReason?: string;
   /** Машинный вид причины запрета: по нему окно подбирает перевод. */
-  blockedCode?: "protected_path" | "never" | "device_write" | "delete_root";
-  /** Путь (`protected_path`) или имя программы (`never`). */
+  blockedCode?: BlockedCode;
+  /** Путь (`protected_path`, `secret_read`), имя программы (`never`) или команда (`secret_output`). */
   blockedArg?: string;
+  /**
+   * Шаг выполнится, но касается файла с секретами: сам файл; маска, под которую
+   * он может попасть; каталог целиком; `secret_replace` — файл уже есть, и его
+   * содержимое заменится целиком.
+   */
+  noticeCode?: "secret_file" | "secret_mask" | "secret_archive" | "secret_replace";
   /** Только у `edit`. */
   diff?: DiffLine[];
 }
@@ -44,6 +59,22 @@ export interface PendingPlan {
   steps: PlanStep[];
   /** Когда план будет отклонён сам, Unix-миллисекунды. */
   expiresAt: number;
+  /** У сервера включена очередь (#318): план может встать в неё после подтверждения. */
+  queue: PlanQueueNote | null;
+}
+
+/** Что сказать об очереди сервера в окне плана. Считает ядро. */
+export interface PlanQueueNote {
+  /** Сколько задач план правда будет ждать; 0 — начнётся сразу. */
+  ahead: number;
+  ttlSecs: number;
+  /** План короткий: чужих тяжёлых и порога нагрузки не ждёт (#333). */
+  light: boolean;
+  /**
+   * Идущая задача другой сессии агента, рядом с которой пойдёт короткий план.
+   * Меняется, пока окно открыто (`agent://plan_queue`).
+   */
+  beside: { jobId: string; intent: string } | null;
 }
 
 /** Исход шага в итоге плана. Вывода команд здесь нет намеренно: он может нести секреты. */
@@ -67,14 +98,29 @@ export interface PlanReport {
   reason: string | null;
   done: number;
   total: number;
+  /** План прошёл без вопроса, под «доверием на время». */
+  unattended: boolean;
+}
+
+/** Планы, прошедшие без вопроса и ещё не просмотренные человеком. */
+export interface UnattendedSummary {
+  count: number;
+  /** Время самой старой непросмотренной записи (ISO). */
+  since: string | null;
+  /** Серверы как в журнале, без повторов, от последнего к первому. */
+  hosts: string[];
+  /** Отметка «просмотрено»: записи с id больше неё не просмотрены. */
+  afterId: number;
 }
 
 /** Почему карточка плана больше не действует (#257). */
-export type PlanGoneReason = "expired" | "rejected" | "cancelled";
+export type PlanGoneReason = "expired" | "rejected" | "cancelled" | "approved";
 
 const PLAN_EVENT = "agent://plan";
 const PLAN_GONE_EVENT = "agent://plan_gone";
+const PLAN_QUEUE_EVENT = "agent://plan_queue";
 const PLAN_RESULT_EVENT = "agent://plan_result";
+const UNATTENDED_EVENT = "agent://unattended_changed";
 
 /**
  * Планы агента, ожидающие подтверждения (#205, #206).
@@ -97,6 +143,33 @@ export const useAgentPlansStore = defineStore("agentPlans", () => {
    * `dismissGone(id)`.
    */
   const gone = ref<Record<string, PlanGoneReason>>({});
+  /** Счётчик «без вопроса»: хранится в базе, переживает перезапуск. */
+  const unattended = ref<UnattendedSummary>({ count: 0, since: null, hosts: [], afterId: 0 });
+
+  /** Принимаем только сводку с числовым `count`: пустой ответ (старая заглушка) не обнуляет поле. */
+  function setUnattended(s: UnattendedSummary | null | undefined) {
+    if (s && typeof s.count === "number") unattended.value = s;
+  }
+
+  async function refreshUnattended(): Promise<void> {
+    try {
+      setUnattended(await invoke<UnattendedSummary | null>("agent_unattended_summary"));
+    } catch (e) {
+      // Счётчик перечитается по следующему событию.
+      console.error("agent_unattended_summary:", e);
+    }
+  }
+
+  /**
+   * Только по действию человека: агент и время счётчик не сбрасывают.
+   * `upToId` — номер последней записи, которую окно показало (отметка не
+   * уходит дальше показанного и не двигается назад).
+   */
+  async function markUnattendedSeen(upToId: number): Promise<void> {
+    setUnattended(
+      await invoke<UnattendedSummary | null>("agent_unattended_mark_seen", { upToId }),
+    );
+  }
 
   function markGone(id: string, reason: PlanGoneReason) {
     if (queue.value.some((p) => p.id === id)) {
@@ -153,33 +226,59 @@ export const useAgentPlansStore = defineStore("agentPlans", () => {
         queue.value = [...queue.value, e.payload];
       }
     });
+    // Очередь сервера изменилась, пока план ждёт ответа: и у открытого, и у тех,
+    // что стоят за ним.
+    const unlistenQueue = await listen<{ id: string; queue: PlanQueueNote }>(
+      PLAN_QUEUE_EVENT,
+      (e) => {
+        queue.value = queue.value.map((p) =>
+          p.id === e.payload.id ? { ...p, queue: e.payload.queue } : p,
+        );
+      },
+    );
     const unlistenGone = await listen<{ id: string; reason: PlanGoneReason }>(
       PLAN_GONE_EVENT,
       (e) => {
         // Свой отказ карточка уже убрала сама; чужой или по сроку — помечаем.
-        if (e.payload.reason !== "rejected") markGone(e.payload.id, e.payload.reason);
+        // «approved» — подтвердили из уведомления: итог придёт как plan_result.
+        if (e.payload.reason !== "rejected" && e.payload.reason !== "approved")
+          markGone(e.payload.id, e.payload.reason);
         else drop(e.payload.id);
       },
     );
     const unlistenResult = await listen<PlanReport>(PLAN_RESULT_EVENT, (e) => {
       results.value = [...results.value.filter((r) => r.planId !== e.payload.planId), e.payload];
     });
+    const unlistenUnattended = await listen<UnattendedSummary>(UNATTENDED_EVENT, (e) => {
+      setUnattended(e.payload);
+    });
+    await refreshUnattended();
     await refresh();
     return () => {
+      unlistenUnattended();
       unlistenPlan();
       unlistenResult();
+      unlistenQueue();
       unlistenGone();
     };
   }
 
-  async function answer(id: string, approve: boolean): Promise<void> {
+  /**
+   * `besideJobId` — номер идущей задачи, которая стояла в окне в момент нажатия
+   * (`queue.beside.jobId`). Без него перезапуск службы ждёт конца чужой задачи.
+   */
+  async function answer(
+    id: string,
+    approve: boolean,
+    besideJobId: string | null = null,
+  ): Promise<void> {
     if (busy.value) return;
     busy.value = true;
     error.value = null;
     try {
-      const answered = await invoke<boolean>(approve ? "agent_plan_approve" : "agent_plan_reject", {
-        id,
-      });
+      const answered = approve
+        ? await invoke<boolean>("agent_plan_approve", { id, besideJobId })
+        : await invoke<boolean>("agent_plan_reject", { id });
       // `false` при подтверждении — плана уже нет (агент не дождался): карточку
       // не убираем молча, а помечаем, как после события plan_gone.
       if (approve && !answered) markGone(id, "expired");
@@ -204,5 +303,5 @@ export const useAgentPlansStore = defineStore("agentPlans", () => {
     }
   }
 
-  return { queue, busy, error, results, gone, dismissGone, dismissResult, current, refresh, subscribe, answer, rejectAll };
+  return { queue, busy, error, results, gone, unattended, refreshUnattended, markUnattendedSeen, dismissGone, dismissResult, current, refresh, subscribe, answer, rejectAll };
 });

@@ -15,6 +15,12 @@ const store = usePortForwardsStore();
 const hostsStore = useHostsStore();
 const sessionsStore = useSessionsStore();
 
+/**
+ * Номер сервера — когда экран стоит вкладкой «Пробросы» на странице сервера:
+ * видны только его пробросы, новый заводится сразу для него.
+ */
+const props = defineProps<{ hostId?: number }>();
+
 onMounted(() => {
   store.ensureLoaded();
   hostsStore.ensureLoaded();
@@ -57,6 +63,7 @@ const filters = computed<PageFilter[]>(() => [
 const filteredForwards = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
   return store.forwards.filter((forward) => {
+    if (props.hostId !== undefined && forward.hostId !== props.hostId) return false;
     if (selectedKind.value !== "all" && forward.kind !== selectedKind.value) return false;
     if (!query) return true;
     return (
@@ -70,12 +77,20 @@ const filteredForwards = computed(() => {
 watch(
   () => hostsStore.hosts,
   (hosts) => {
-    if (formHostId.value == null && hosts.length > 0) formHostId.value = hosts[0].id;
+    if (formHostId.value == null && hosts.length > 0) formHostId.value = props.hostId ?? hosts[0].id;
   },
   { immediate: true },
 );
 
 const needsRemote = computed(() => formKind.value !== "dynamic");
+/**
+ * Обратный проброс ядро при подключении не запускает, поэтому галочки у него
+ * нет. Уже сохранённую отметку не трогаем, а новую не ставим: выставленная у
+ * другого типа до переключения уехала бы в правило незаметно.
+ */
+const savedRemoteAutoStart = computed(() =>
+  store.forwards.some((f) => f.id === editingId.value && f.kind === "remote" && f.autoStart),
+);
 const canSave = computed(() => {
   if (formHostId.value == null) return false;
   if (!formLocalPort.value && formLocalPort.value !== 0) return false;
@@ -86,7 +101,7 @@ const canSave = computed(() => {
 function resetForm() {
   editingId.value = null;
   formOpen.value = false;
-  formHostId.value = hostsStore.hosts[0]?.id ?? null;
+  formHostId.value = props.hostId ?? hostsStore.hosts[0]?.id ?? null;
   formKind.value = "local";
   formLabel.value = "";
   formLocalHost.value = "127.0.0.1";
@@ -128,7 +143,7 @@ async function save() {
     localPort: Number(formLocalPort.value),
     remoteHost: needsRemote.value ? formRemoteHost.value.trim() : null,
     remotePort: needsRemote.value ? Number(formRemotePort.value) : null,
-    autoStart: formAutoStart.value,
+    autoStart: formKind.value === "remote" ? savedRemoteAutoStart.value : formAutoStart.value,
   };
   try {
     if (editingId.value !== null) await store.update(editingId.value, data);
@@ -197,7 +212,7 @@ function routeLabel(f: PortForward): string {
 </script>
 
 <template>
-  <div class="p-6">
+  <div class="p-6" data-testid="forwards-page" :data-host="hostId">
     <PageHeader
       v-model:search-query="searchQuery"
       v-model:selected-filter="selectedKind"
@@ -210,6 +225,7 @@ function routeLabel(f: PortForward): string {
       <button
         type="button"
         class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-r8 bg-accent text-on-accent hover:bg-accent-hover"
+        data-testid="forward-add"
         @click="startAdd"
       >
         <Plus :size="16" />
@@ -250,6 +266,10 @@ function routeLabel(f: PortForward): string {
                 <div>
                   <div class="text-body font-semibold text-on-surface">{{ forward.label || t(`forwards.kind.${forward.kind}`) }}</div>
                   <div class="text-xs text-on-surface-muted">{{ hostName(forward.hostId) }} · {{ t(`forwards.kind.${forward.kind}`) }}</div>
+                  <!-- Отметка об автозапуске сохранена, а работать не будет: говорим здесь, форму могут и не открыть. -->
+                  <div v-if="forward.kind === 'remote' && forward.autoStart" class="text-xs text-warning-text" data-testid="forward-row-manual">
+                    {{ t("forwards.remoteManual") }}
+                  </div>
                 </div>
               </div>
             </td>
@@ -336,8 +356,11 @@ function routeLabel(f: PortForward): string {
             </div>
           </div>
 
-          <label class="flex items-center gap-2 text-sm text-on-surface cursor-pointer mb-4">
-            <input v-model="formAutoStart" type="checkbox" class="accent-accent" />
+          <p v-if="formKind === 'remote'" class="mb-4 text-xs text-on-surface-muted" data-testid="forward-manual-start">
+            {{ t("forwards.remoteManual") }}
+          </p>
+          <label v-else class="flex items-center gap-2 text-sm text-on-surface cursor-pointer mb-4">
+            <input v-model="formAutoStart" type="checkbox" class="accent-accent" data-testid="forward-auto-start" />
             {{ t("forwards.autoStartLabel") }}
           </label>
 

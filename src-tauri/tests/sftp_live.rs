@@ -29,7 +29,7 @@ impl client::Handler for AcceptAnyKey {
 
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::ssh_key::PublicKey,
+        _key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // TOFU проверяется отдельно (#046); здесь интересует транспорт.
         Ok(true)
@@ -46,12 +46,11 @@ async fn connect() -> Handle<AcceptAnyKey> {
     let key_path = std::env::var("DARWAZA_LIVE_KEY")
         .expect("DARWAZA_LIVE_KEY не задан — см. docs/05-manual-testing/ssh-live-test.md");
 
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    let config = Arc::new(config);
 
     let mut session = client::connect(config, ("127.0.0.1", port), AcceptAnyKey)
         .await
@@ -325,10 +324,9 @@ async fn proxy_jump_through_intermediate_host() {
         .await
         .expect("direct-tcpip до цели");
 
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    let config = Arc::new(config);
     let mut target = client::connect_stream(config, channel.into_stream(), AcceptAnyKey)
         .await
         .expect("handshake через туннель");
@@ -410,10 +408,9 @@ async fn agent_auth_against_real_sshd() {
     }
 
     let port: u16 = env_or("DARWAZA_LIVE_PORT", "2222").parse().expect("port");
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    let config = Arc::new(config);
     let mut session = client::connect(config, ("127.0.0.1", port), AcceptAnyKey)
         .await
         .expect("connect");
@@ -431,7 +428,8 @@ async fn agent_auth_against_real_sshd() {
     let user = env_or("DARWAZA_LIVE_USER", &whoami());
 
     let mut accepted = false;
-    for key in identities {
+    for identity in identities {
+        let key = identity.public_key().into_owned();
         let res = session
             .authenticate_publickey_with(user.clone(), key, rsa_hash, &mut agent)
             .await
@@ -521,7 +519,7 @@ async fn remote_forward_delivers_incoming_connections() {
 
         async fn check_server_key(
             &mut self,
-            _key: &russh::keys::ssh_key::PublicKey,
+            _key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
@@ -533,10 +531,12 @@ async fn remote_forward_delivers_incoming_connections() {
             _connected_port: u32,
             _originator_address: &str,
             _originator_port: u32,
+            reply: client::ChannelOpenHandle,
             _session: &mut client::Session,
         ) -> Result<(), Self::Error> {
             let port = self.local_port.load(Ordering::SeqCst) as u16;
             tokio::spawn(async move {
+                reply.accept().await;
                 let mut local = tokio::net::TcpStream::connect(("127.0.0.1", port))
                     .await
                     .expect("подключение к локальной цели");
@@ -560,10 +560,9 @@ async fn remote_forward_delivers_incoming_connections() {
     });
 
     let port: u16 = env_or("DARWAZA_LIVE_PORT", "2222").parse().expect("port");
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    let config = Arc::new(config);
     let mut session = client::connect(
         config,
         ("127.0.0.1", port),
@@ -641,7 +640,7 @@ async fn agent_forwarding_exposes_agent_to_remote() {
 
         async fn check_server_key(
             &mut self,
-            _key: &russh::keys::ssh_key::PublicKey,
+            _key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
@@ -649,11 +648,13 @@ async fn agent_forwarding_exposes_agent_to_remote() {
         async fn server_channel_open_agent_forward(
             &mut self,
             channel: russh::Channel<client::Msg>,
+            reply: client::ChannelOpenHandle,
             _session: &mut client::Session,
         ) -> Result<(), Self::Error> {
             let sock = std::env::var("SSH_AUTH_SOCK").expect("SSH_AUTH_SOCK");
             tokio::spawn(async move {
                 if let Ok(mut agent) = tokio::net::UnixStream::connect(&sock).await {
+                    reply.accept().await;
                     let mut stream = channel.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut agent, &mut stream).await;
                 }
@@ -663,10 +664,9 @@ async fn agent_forwarding_exposes_agent_to_remote() {
     }
 
     let port: u16 = env_or("DARWAZA_LIVE_PORT", "2222").parse().expect("port");
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    let config = Arc::new(config);
     let mut session = client::connect(config, ("127.0.0.1", port), AgentForwardHandler)
         .await
         .expect("connect");

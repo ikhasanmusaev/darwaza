@@ -71,6 +71,31 @@ const row = (page: Page, name: string) => page.getByTestId("files-entry-right").
 const cell = (page: Page, name: string, column: string) => row(page, name).getByTestId(`files-entry-right-${column}`);
 
 test.describe("список файлов экрана SFTP — таблица", () => {
+  test("обычная папка: строки о скрытых записях нет", async ({ page }) => {
+    await openScreen(page);
+    // Обычная папка: строки нет вовсе.
+    await expect(page.getByTestId("files-skipped-right")).toHaveCount(0);
+    await expect(page.getByTestId("files-skipped-left")).toHaveCount(0);
+  });
+
+  test("скрытые записи: число от ядра показано текстом", async ({ page }) => {
+    await mockTauriInvoke(page, {
+      ...handlers(),
+      sftp_list_counted: () => ({ entries: REMOTE, hidden: 2 }),
+    });
+    await page.goto("/hosts");
+    await page.getByTestId("sidebar-sftp").click();
+    await page.getByTestId("files-source-right").selectOption("host:1");
+    await emitTauriEvent(page, "session:status", { event: "status", sessionId: "files-session-1", status: "CONNECTED" });
+    await expect(page.getByTestId("files-entry-right")).toHaveCount(REMOTE.length);
+
+    const hidden = page.getByTestId("files-skipped-right");
+    await expect(hidden).toHaveAttribute("data-count", "2");
+    await expect(hidden).toContainText("Yashirilgan yozuvlar: 2");
+    // Свой компьютер ничего не скрывает.
+    await expect(page.getByTestId("files-skipped-left")).toHaveCount(0);
+  });
+
   test("в каждой ячейке данные или прочерк; права — под именем", async ({ page }) => {
     await page.setViewportSize({ width: 2000, height: 800 });
     await openScreen(page);

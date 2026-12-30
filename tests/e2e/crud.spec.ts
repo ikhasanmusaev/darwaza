@@ -296,6 +296,39 @@ test.describe("S214 — читающие команды с sudo для аген�
     expect(state.hosts[0].agentAccess).toBe(true);
   });
 
+  test("строки sudo, которые агенту всё равно не выполнить, названы с причиной; без замечаний экран молчит", async ({ page }) => {
+    const state = { identities: [] as MockIdentity[], hosts: [] as MockHost[] };
+    const asked: string[][] = [];
+    await mockTauriInvoke(page, {
+      ...makeHandlers(state),
+      agent_sudo_list_check: (args: any) => {
+        asked.push(args.lines);
+        return args.lines.flatMap((line: string, index: number) =>
+          line.includes("/etc/shadow")
+            ? [{ index, blockedCode: "secret_read", blockedArg: "/etc/shadow", blockedReason: "запасной текст ядра" }]
+            : [],
+        );
+      },
+    });
+    await page.goto("/hosts/new");
+    await page.getByTestId("host-ai-toggle").click();
+    await page.getByTestId("host-agent-access").click();
+    await page.getByRole("button", { name: "Yoqish", exact: true }).click();
+
+    await page.getByTestId("host-agent-sudo").fill("ufw status\n\ncat /etc/shadow");
+    const problems = page.getByTestId("host-agent-sudo-problem");
+    await expect(problems).toHaveCount(1);
+    await expect(problems.locator("code")).toHaveText("cat /etc/shadow");
+    await expect(problems).toContainText("'/etc/shadow' agentga berilmaydi");
+    await expect(problems).not.toContainText("запасной текст ядра");
+    expect(asked[asked.length - 1]).toEqual(["ufw status", "", "cat /etc/shadow"]);
+
+    await page.getByTestId("host-agent-sudo").fill("ufw status");
+    await expect(page.getByTestId("host-agent-sudo-blocked")).toHaveCount(0);
+    // Пустой ответ — не одобрение: сказано только, как проверяли.
+    await expect(page.getByTestId("host-agent-sudo-by-text")).toBeVisible();
+  });
+
   test("флажок AGENT требует подтверждения, а выключается сразу", async ({ page }) => {
     const state = {
       identities: [] as MockIdentity[],
@@ -325,7 +358,8 @@ test.describe("S214 — читающие команды с sudo для аген�
     await page.goto("/hosts");
 
     const row = page.getByTestId("host-row");
-    await expect(row).toContainText("noma'lum");
+    // Проверка доступности выключена: в столбце «Статус» прочерк.
+    await expect(row.getByTestId("host-status")).toHaveAttribute("data-status", "off");
     const checkbox = row.getByTestId("host-agent-access-row");
     await checkbox.click();
     await expect(page.getByRole("alertdialog")).toBeVisible();

@@ -9,10 +9,21 @@ use super::session::{SessionHandle, SessionStatus};
 /// Контекст ожидающего host-key prompt'а. Хранится в `SshManager` до тех пор,
 /// пока UI не пришлёт accept/reject через `ssh_accept_host_key`/`ssh_reject_host_key`.
 pub struct PendingHostKeyPrompt {
+    /// Номер самого запроса (не сессии): в цепочке через промежуточный хост у
+    /// всех звеньев один номер сессии, и ответ должен относиться к тому
+    /// вопросу, который человек видел.
+    pub prompt_id: Uuid,
     pub hostname: String,
     pub key_type: String,
     pub fingerprint: String,
     pub responder: oneshot::Sender<bool>,
+}
+
+/// Данные вопроса о ключе, которые нужны, чтобы решить его (копия).
+pub struct PromptData {
+    pub hostname: String,
+    pub key_type: String,
+    pub fingerprint: String,
 }
 
 /// Ожидающий ответа запрос аутентификации (#153).
@@ -129,6 +140,18 @@ impl SshManager {
         self.sftp.lock().await.remove(&id)
     }
 
+    /// Запомнить, чем вошли на целевой сервер сессии.
+    pub async fn set_login(&self, id: Uuid, login: super::login_method::LoginMethod) {
+        if let Some(h) = self.sessions.write().await.get_mut(&id) {
+            h.login = Some(login);
+        }
+    }
+
+    /// Чем вошла сессия; `None` — сессии нет или вход не завершён.
+    pub async fn login_of(&self, id: Uuid) -> Option<super::login_method::LoginMethod> {
+        self.sessions.read().await.get(&id).and_then(|h| h.login)
+    }
+
     pub async fn set_status(&self, id: Uuid, status: SessionStatus) {
         if let Some(h) = self.sessions.write().await.get_mut(&id) {
             h.status = status;
@@ -184,9 +207,68 @@ impl SshManager {
         self.pending_auth.lock().await.remove(&id)
     }
 
+    /// Ответить «нет» на ждущие вопросы о ключе сервера и о коде входа.
+    ///
+    /// Нужно тому, кто закрывает своё соединение, пока оно ещё входит: команда
+    /// `Disconnect` лежит в очереди сессии, которую никто не читает, пока
+    /// вход ждёт человека, и окно с вопросом осталось бы висеть.
+    pub async fn cancel_prompts(&self, id: Uuid) {
+        if let Some(prompt) = self.take_prompt(id).await {
+            let _ = prompt.responder.send(false);
+        }
+        if let Some(auth) = self.take_auth_prompt(id).await {
+            let _ = auth.responder.send(None);
+        }
+    }
+
     /// Извлечь pending prompt для отправки решения (accept/reject).
     pub async fn take_prompt(&self, id: Uuid) -> Option<PendingHostKeyPrompt> {
         self.pending_prompts.lock().await.remove(&id)
+    }
+
+    /// Ответить на вопрос о ключе: номер вопроса сверяется, `decide` решает
+    /// (например, записывает ключ в базу), вопрос снимается и ответ уходит —
+    /// всё под одним замком очереди. `decide` получает копию данных вопроса.
+    /// Ошибка `decide` оставляет вопрос ждать: человек повторит или откажется.
+    ///
+    /// `Ok(false)` — вопроса с таким номером не ждёт ответа (другой номер или
+    /// уже снят); запрос при этом остаётся как был.
+    pub async fn answer_prompt<E, F, Fut>(
+        &self,
+        id: Uuid,
+        prompt_id: Uuid,
+        decide: F,
+    ) -> Result<bool, E>
+    where
+        F: FnOnce(PromptData) -> Fut,
+        Fut: std::future::Future<Output = Result<bool, E>>,
+    {
+        let mut guard = self.pending_prompts.lock().await;
+        let Some(prompt) = guard.get(&id).filter(|p| p.prompt_id == prompt_id) else {
+            return Ok(false);
+        };
+        let data = PromptData {
+            hostname: prompt.hostname.clone(),
+            key_type: prompt.key_type.clone(),
+            fingerprint: prompt.fingerprint.clone(),
+        };
+        let accepted = decide(data).await?;
+        if let Some(prompt) = guard.remove(&id) {
+            if prompt.responder.send(accepted).is_err() {
+                tracing::warn!(target: "ssh.tofu", "responder dropped before the answer reached handler");
+            }
+        }
+        Ok(true)
+    }
+
+    /// Одна сессия по номеру, в том числе соединение только для файлов (его
+    /// `snapshot` не показывает). Для тех, кто открыл своё соединение.
+    pub async fn lookup(&self, id: Uuid) -> Option<SessionInfo> {
+        self.sessions.read().await.get(&id).map(|h| SessionInfo {
+            status: h.status,
+            address: h.address.clone(),
+            user: h.user.clone(),
+        })
     }
 
     pub async fn snapshot(&self) -> Vec<SessionSnapshot> {
@@ -201,9 +283,17 @@ impl SshManager {
                 session_id: *id,
                 host_id: h.host_id,
                 status: h.status,
+                background: h.background,
             })
             .collect()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub status: SessionStatus,
+    pub address: String,
+    pub user: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -212,6 +302,9 @@ pub struct SessionSnapshot {
     pub session_id: Uuid,
     pub host_id: i64,
     pub status: SessionStatus,
+    /// Окну не нужно: вкладки у такого соединения нет.
+    #[serde(skip)]
+    pub background: bool,
 }
 
 #[cfg(test)]
@@ -229,7 +322,11 @@ mod root_tests {
                 SessionHandle {
                     host_id,
                     files_only: true,
+                    background: false,
                     status: SessionStatus::Connected,
+                    address: "h.example:22".into(),
+                    user: "u".into(),
+                    login: None,
                     cmd_tx,
                 },
             )

@@ -17,7 +17,7 @@
 use crate::master::MasterKeyring;
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 /// Под какими видами лежат данные аккаунта. Номер один и тот же: аккаунт
 /// единственный.
@@ -66,11 +66,22 @@ impl Active {
 #[derive(Clone, Default)]
 pub struct SyncSession {
     inner: Arc<RwLock<Option<Active>>>,
+    /// Вход, выход и восстановление — по одному. Иначе восстановление, успевшее
+    /// прочитать токен до выхода, вернуло бы вход уже после него.
+    change: Arc<Mutex<()>>,
+    /// Один проход синхронизации за раз, см. `begin_pass`.
+    pass: Arc<Mutex<()>>,
 }
 
 impl SyncSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Дождаться конца идущего прохода и начать свой. Брать **до** `current()`:
+    /// проход прежнего аккаунта не должен писать курсор поверх нового.
+    pub async fn begin_pass(&self) -> OwnedMutexGuard<()> {
+        self.pass.clone().lock_owned().await
     }
 
     pub async fn current(&self) -> Option<Active> {
@@ -87,6 +98,7 @@ impl SyncSession {
     /// человек сможет, просто после перезапуска придётся войти снова. Отказать
     /// во входе из-за недоступного хранилища было бы хуже.
     pub async fn set(&self, db: &SqlitePool, master: &MasterKeyring, active: Active) {
+        let _change = self.change.lock().await;
         // Следы прежнего входа — из обоих хранилищ. Запись, сделанная до S1
         // в keyring при включённом мастер-пароле, иначе осталась бы там, а
         // чужой старый ключ пережил бы смену аккаунта.
@@ -102,17 +114,26 @@ impl SyncSession {
     }
 
     /// Обновить токены, не трогая ключ и адрес.
+    ///
+    /// `used` — токен, по которому обновляли. Пока шёл запрос, человек мог выйти
+    /// или войти в другой аккаунт: тогда новые токены ничьи, и сохранять их
+    /// нельзя.
     pub async fn refreshed(
         &self,
         db: &SqlitePool,
         master: &MasterKeyring,
+        used: &str,
         access: String,
         refresh: String,
     ) {
+        let _change = self.change.lock().await;
         let mut guard = self.inner.write().await;
-        if let Some(active) = guard.as_mut() {
-            active.access_token = access.clone();
-            active.refresh_token = refresh.clone();
+        match guard.as_mut() {
+            Some(active) if active.refresh_token == used => {
+                active.access_token = access;
+                active.refresh_token = refresh.clone();
+            }
+            _ => return,
         }
         drop(guard);
         save(db, master, KIND_REFRESH, &refresh).await;
@@ -120,6 +141,7 @@ impl SyncSession {
 
     /// Выйти: забыть всё и здесь, и в обоих хранилищах.
     pub async fn clear(&self, db: &SqlitePool, master: &MasterKeyring) {
+        let _change = self.change.lock().await;
         *self.inner.write().await = None;
         for kind in KINDS {
             crate::secrets::delete(db, master, kind, ONLY).await;
@@ -133,6 +155,7 @@ impl SyncSession {
     /// запуске тогда тихо ничего не найдёт). Уже идущий вход не заменяется.
     /// `true` — вход восстановлен этим вызовом.
     pub async fn restore_saved(&self, db: &SqlitePool, master: &MasterKeyring) -> bool {
+        let _change = self.change.lock().await;
         if self.is_signed_in().await {
             return false;
         }
@@ -279,7 +302,13 @@ mod tests {
         let session = SyncSession::new();
         session.set(&db, &master, active()).await;
         session
-            .refreshed(&db, &master, "access-2".into(), "refresh-2".into())
+            .refreshed(
+                &db,
+                &master,
+                "refresh-1",
+                "access-2".into(),
+                "refresh-2".into(),
+            )
             .await;
 
         let after_restart = SyncSession::new();
@@ -333,6 +362,59 @@ mod tests {
 
         // Уже вошедшего не заменяют.
         assert!(!after_restart.restore_saved(&db, &master).await);
+    }
+
+    /// Выход и восстановление одновременно: после выхода входа нет, в каком бы
+    /// порядке они ни шли.
+    #[tokio::test]
+    async fn signing_out_wins_over_a_restore_in_flight() {
+        let (db, master) = unlocked_vault().await;
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?1, 'a@example.org')")
+            .bind(EMAIL_KEY)
+            .execute(&db)
+            .await
+            .unwrap();
+        for restore_first in [true, false] {
+            SyncSession::new().set(&db, &master, active()).await;
+            let session = SyncSession::new();
+            if restore_first {
+                tokio::join!(
+                    session.restore_saved(&db, &master),
+                    session.clear(&db, &master)
+                );
+            } else {
+                tokio::join!(
+                    session.clear(&db, &master),
+                    session.restore_saved(&db, &master)
+                );
+            }
+            assert!(!session.is_signed_in().await);
+            assert!(!session.restore_saved(&db, &master).await);
+        }
+    }
+
+    /// Токены, пришедшие после выхода или смены аккаунта, не сохраняются.
+    #[tokio::test]
+    async fn late_tokens_do_not_come_back_after_sign_out() {
+        let (db, master) = unlocked_vault().await;
+        let session = SyncSession::new();
+        session.set(&db, &master, active()).await;
+        session.clear(&db, &master).await;
+        session
+            .refreshed(&db, &master, "refresh-1", "a".into(), "late".into())
+            .await;
+        let saved = master.load_secret(&db, KIND_REFRESH, ONLY).await.unwrap();
+        assert_eq!(saved, None);
+
+        let other = Active {
+            refresh_token: "other".into(),
+            ..active()
+        };
+        session.set(&db, &master, other).await;
+        session
+            .refreshed(&db, &master, "refresh-1", "a".into(), "late".into())
+            .await;
+        assert_eq!(session.current().await.unwrap().refresh_token, "other");
     }
 
     #[tokio::test]

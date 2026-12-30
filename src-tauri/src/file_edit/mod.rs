@@ -61,6 +61,17 @@ pub enum EditState {
     Stopped,
 }
 
+impl EditState {
+    /// Правка не дошла до сервера, и человек об этом не решал. Копии чистятся при
+    /// следующем запуске, так что выход потерял бы её совсем.
+    pub fn is_unsent(self) -> bool {
+        matches!(
+            self,
+            Self::Uploading | Self::Conflict | Self::Error | Self::Stopped
+        )
+    }
+}
+
 /// Что видит интерфейс об одной правке.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +171,13 @@ pub fn safe_file_name(remote_path: &str) -> String {
         format!(".{trimmed}")
     } else {
         trimmed.to_string()
+    };
+    // Имя устройства Windows (`aux.c`, `nul.txt`): копия легла бы не в файл.
+    // `\` и `:` выше уже заменены, так что сработать может только оно.
+    let name = if crate::transfers::tree::windows_forbids(&name) {
+        format!("_{name}")
+    } else {
+        name
     };
     if runs_when_opened(&name) {
         format!("{name}.txt")
@@ -298,6 +316,14 @@ impl EditManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_device_name_gets_a_prefix_and_ordinary_names_do_not() {
+        assert_eq!(safe_file_name("/srv/aux.c"), "_aux.c");
+        assert_eq!(safe_file_name("/srv/NUL"), "_NUL");
+        assert_eq!(safe_file_name("/etc/nginx.conf"), "nginx.conf");
+        assert_eq!(safe_file_name("/srv/console.txt"), "console.txt");
+    }
 
     fn stamp(size: u64, secs: u64) -> Stamp {
         Stamp {

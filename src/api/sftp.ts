@@ -54,13 +54,21 @@ export interface SftpEntry {
   group?: string | null;
 }
 
+/** Список папки и число записей, скрытых из-за недопустимых имён. */
+export interface SftpListing {
+  entries: SftpEntry[];
+  hidden: number;
+}
+
 export const sftpApi = {
   /**
    * Соединение только для файлов (экран SFTP): вход и проверка ключа хоста те
    * же, что у терминала, но без оболочки и без вкладки. Возвращает id сразу;
-   * готовность приходит событием `session:status`.
+   * готовность приходит событием `session:status`. `byUser` — подключается
+   * человек, а не автоматическое переподключение.
    */
-  connect: (hostId: number) => invoke<{ sessionId: string }>("sftp_connect", { hostId }),
+  connect: (hostId: number, byUser: boolean) =>
+    invoke<{ sessionId: string }>("sftp_connect", { hostId, byUser }),
 
   /** Закрыть такое соединение целиком (не только SFTP-подсистему). */
   disconnect: (sessionId: string) => invoke<void>("ssh_disconnect", { sessionId }),
@@ -71,6 +79,10 @@ export const sftpApi = {
   /** Список файлов: директории первыми, дальше по имени (сортирует backend). */
   list: (sessionId: string, path: string) =>
     invoke<SftpEntry[]>("sftp_list", { sessionId, path }),
+
+  /** То же, но с числом скрытых записей (сервер прислал недопустимое имя). */
+  listCounted: (sessionId: string, path: string) =>
+    invoke<SftpListing>("sftp_list_counted", { sessionId, path }),
 
   /** Путь на уровень выше. Разбор путей живёт в backend, чтобы не дублировать. */
   parent: (path: string) => invoke<string>("sftp_parent", { path }),
@@ -103,14 +115,6 @@ export const sftpApi = {
   /** Сменить права (`mode` 0..0o7777). Только права: владелец и даты не меняются. */
   chmod: (sessionId: string, path: string, mode: number) =>
     invoke<void>("sftp_chmod", { sessionId, path, mode }),
-
-  /** Возвращает число переданных байт. */
-  download: (sessionId: string, remotePath: string, localPath: string) =>
-    invoke<number>("sftp_download", { sessionId, remotePath, localPath }),
-
-  /** Возвращает число переданных байт. */
-  upload: (sessionId: string, localPath: string, remotePath: string) =>
-    invoke<number>("sftp_upload", { sessionId, localPath, remotePath }),
 
   /** Положить картинку (PNG в base64) на сервер; возвращает путь к файлу. */
   putClipboardImage: (sessionId: string, data: string) =>

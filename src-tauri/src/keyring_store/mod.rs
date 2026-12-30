@@ -146,6 +146,8 @@ pub fn delete(kind: &str, id: i64) -> Result<(), String> {
 pub mod kinds {
     pub const PASSWORD: &str = "password";
     pub const PASSPHRASE: &str = "passphrase";
+    /// Токен доступа к CI (#180).
+    pub const CI_TOKEN: &str = "ci_token";
 }
 
 /// Есть ли на этой машине рабочее системное хранилище (#169).

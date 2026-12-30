@@ -132,24 +132,40 @@ const READ_ONLY_SUBCOMMANDS: [(&str, &[&str]); 4] = [
 /// вне кавычек (раскрытие `{-exec,sh}` даёт отдельные слова). Лишний отказ
 /// стоит одного подтверждения, пропущенный разбор — выполнения без него.
 pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, Refusal> {
+    Ok(split_words(line)?.into_iter().map(|w| w.text).collect())
+}
+
+/// Слово команды и то, что от него останется увидеть только оболочке.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Word {
+    pub(super) text: String,
+    /// Вне кавычек есть `*`, `?` или `[`: оболочка подставит имена файлов.
+    pub(super) glob: bool,
+    /// Начинается с `#` вне кавычек: для оболочки дальше комментарий.
+    comment: bool,
+}
+
+fn split_words(line: &str) -> Result<Vec<Word>, Refusal> {
     let mut words = Vec::new();
-    let mut cur = String::new();
+    let mut cur = Word::default();
     let mut in_word = false;
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         match c {
-            c if c.is_whitespace() => {
+            ' ' | '\t' | '\n' | '\r' => {
                 if in_word {
                     words.push(std::mem::take(&mut cur));
                     in_word = false;
                 }
             }
+            // Неразрывный и прочие пробелы для `sh` — обычные буквы слова.
+            c if c.is_whitespace() => return Err(Refusal::Chaining("необычный пробел")),
             '\'' => {
                 in_word = true;
                 loop {
                     match chars.next() {
                         Some('\'') => break,
-                        Some(x) => cur.push(x),
+                        Some(x) => cur.text.push(x),
                         None => return Err(Refusal::Chaining("незакрытую кавычку")),
                     }
                 }
@@ -160,16 +176,16 @@ pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, Refusal> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(n @ ('$' | '`' | '"' | '\\')) => cur.push(n),
+                            Some(n @ ('$' | '`' | '"' | '\\')) => cur.text.push(n),
                             Some(n) => {
-                                cur.push('\\');
-                                cur.push(n);
+                                cur.text.push('\\');
+                                cur.text.push(n);
                             }
                             None => return Err(Refusal::Chaining("незакрытую кавычку")),
                         },
                         Some('$') => return Err(Refusal::Chaining("подстановку переменной")),
                         Some('`') => return Err(Refusal::Chaining("обратные кавычки")),
-                        Some(x) => cur.push(x),
+                        Some(x) => cur.text.push(x),
                         None => return Err(Refusal::Chaining("незакрытую кавычку")),
                     }
                 }
@@ -177,7 +193,7 @@ pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, Refusal> {
             '\\' => {
                 in_word = true;
                 match chars.next() {
-                    Some(n) => cur.push(n),
+                    Some(n) => cur.text.push(n),
                     None => return Err(Refusal::Chaining("экранирование без символа")),
                 }
             }
@@ -187,12 +203,14 @@ pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, Refusal> {
             '{' if chars.as_str().starts_with('}') => {
                 chars.next();
                 in_word = true;
-                cur.push_str("{}");
+                cur.text.push_str("{}");
             }
             '{' | '}' | '(' | ')' => return Err(Refusal::Chaining("скобки")),
             x => {
+                cur.comment |= x == '#' && !in_word;
+                cur.glob |= matches!(x, '*' | '?' | '[');
                 in_word = true;
-                cur.push(x);
+                cur.text.push(x);
             }
         }
     }
@@ -200,6 +218,81 @@ pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, Refusal> {
         words.push(cur);
     }
     Ok(words)
+}
+
+/// Слова одной простой команды — для всего, что идёт без подтверждения.
+pub(super) fn simple_words(command: &str) -> Result<Vec<Word>, Refusal> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(Refusal::Empty);
+    }
+    // Сцепление проверяется ПЕРВЫМ. Иначе список разрешённых обходится
+    // приписыванием второй команды через точку с запятой.
+    for (needle, name) in FORBIDDEN {
+        if trimmed.contains(needle) {
+            return Err(Refusal::Chaining(name));
+        }
+    }
+    reject_control_chars(trimmed)?;
+    let words = split_words(trimmed)?;
+    if words.iter().any(|w| w.comment) {
+        return Err(Refusal::Chaining("комментарий после #"));
+    }
+    program_name(trimmed, &words.first().ok_or(Refusal::Empty)?.text)?;
+    Ok(words)
+}
+
+/// Может ли оболочка подставить вместо маски ключ: `find ?delete` превратится в
+/// `find -delete`, если рядом лежит файл с таким именем.
+///
+/// У читающих файлы команд слова после раскрытия проверяет проба, а у `ls` и
+/// `stat` опасных ключей нет. Для `du` правило своё — `du_mask_may_become_flag`.
+fn glob_may_become_flag(program: &str, word: &Word) -> bool {
+    const HARMLESS: [&str; 8] = ["cat", "head", "tail", "wc", "grep", "file", "ls", "stat"];
+    if !word.glob || HARMLESS.contains(&program) {
+        return false;
+    }
+    if word.text.starts_with('-') {
+        return true;
+    }
+    let pattern: Vec<char> = word.text.chars().collect();
+    // Состав скобок не разбираем: внутри них бывают и кавычки.
+    word.text.starts_with(['*', '?', '['])
+        && (word.text.contains('[')
+            || DANGEROUS_FLAGS.iter().any(|flag| {
+                let flag: Vec<char> = flag.chars().collect();
+                super::secrets::glob_match(&pattern, &flag)
+            }))
+}
+
+/// Может ли маска стать ключом у `du`. Его опасные ключи несут значение, и
+/// перечнем их не закрыть: имя рядом лежащего файла может быть любым. Поэтому
+/// маска обязана начинаться с каталога (`./*`, `/srv/*`) либо стоять после `--`.
+/// `--exclude=*.log` — можно: имя ключа до `=` уже написано и смениться не может.
+fn du_mask_may_become_flag(words: &[Word]) -> bool {
+    let operands_from = words
+        .iter()
+        .enumerate()
+        .position(|(i, w)| w.text == "--" && !(i > 0 && may_take_next(&words[i - 1].text)))
+        .unwrap_or(words.len());
+    words[..operands_from]
+        .iter()
+        .any(|w| {
+            let before = w.text.split(['*', '?', '[']).next().unwrap_or("");
+            w.glob && (before.is_empty() || (before.starts_with('-') && !before.contains('=')))
+        })
+}
+
+/// Может ли ключ `du` забрать следующее слово себе: тогда `--` за ним — его
+/// значение, а не конец ключей. Не знаем наверняка — считаем, что может.
+fn may_take_next(flag: &str) -> bool {
+    /// Ключи без значения.
+    const PLAIN: &str = "0abcDhHklLmPsSx";
+    match flag.strip_prefix('-') {
+        None | Some("") => false,
+        Some(long) if long.starts_with('-') => !long.contains('='),
+        Some(short) => !short.chars().all(|c| PLAIN.contains(c)),
+    }
 }
 
 /// Управляющие символы (кроме пробела и табуляции) в строке команды: оболочка
@@ -217,15 +310,22 @@ fn reject_control_chars(line: &str) -> Result<(), Refusal> {
 ///
 /// Буквы заданы для каждой команды отдельно: `-f` в `ps -ef` — «полный
 /// формат», и запрещать его везде значило бы ломать обычную работу.
-const PROGRAM_FLAGS: [(&str, &[&str], &str); 5] = [
-    // `-K` рвёт соединения, `-D` пишет дамп в файл.
-    ("ss", &["--kill", "--diag"], "KD"),
-    // `-s` / `--set` ставит время.
-    ("date", &["--set"], "s"),
+const PROGRAM_FLAGS: [(&str, &[&str], &str); 8] = [
+    // `-K` рвёт соединения, `-D` пишет дамп в файл, `-F` читает любой файл.
+    ("ss", &["--kill", "--diag", "--filter"], "KDF"),
+    // `-s` / `--set` ставит время. `--file` печатает чужой файл по строке в
+    // тексте ошибки.
+    ("date", &["--set", "--file"], "sf"),
     // `-F` берёт имя из файла и ставит его, `-b` ставит имя по умолчанию.
     ("hostname", &["--file", "--boot"], "Fb"),
-    // `-C` компилирует базу образцов и пишет её на диск.
-    ("file", &["--compile"], "C"),
+    // `-C` компилирует базу образцов и пишет её на диск; `-f` и `-m` читают
+    // список и образцы из файла и цитируют его в ошибках.
+    ("file", &["--compile", "--files-from", "--magic-file"], "Cfm"),
+    // Образцы из файла: чужой файл так сверяется с открытым.
+    ("grep", &["--file", "--exclude-from"], "f"),
+    // Список имён из файла: сами имена печатаются в ошибках.
+    ("wc", &["--files0-from"], ""),
+    ("du", &["--files0-from", "--exclude-from"], "X"),
     // Всё, что чистит, ротирует и перестраивает журнал.
     (
         "journalctl",
@@ -249,11 +349,39 @@ const PROGRAM_FLAGS: [(&str, &[&str], &str); 5] = [
 /// Флаги `journalctl`, которые только читают. Всё остальное — на подтверждение:
 /// список флагов у него длинный, и часть из них управляет самим журналом.
 const JOURNALCTL_LONG: [&str; 33] = [
-    "--unit", "--user-unit", "--since", "--until", "--lines", "--no-pager", "--priority", "--boot",
-    "--dmesg", "--output", "--reverse", "--quiet", "--utc", "--no-hostname", "--identifier",
-    "--grep", "--case-sensitive", "--all", "--full", "--system", "--user", "--catalog",
-    "--list-boots", "--facility", "--cursor", "--after-cursor", "--show-cursor", "--merge",
-    "--directory", "--file", "--machine", "--no-tail", "--disk-usage",
+    "--unit",
+    "--user-unit",
+    "--since",
+    "--until",
+    "--lines",
+    "--no-pager",
+    "--priority",
+    "--boot",
+    "--dmesg",
+    "--output",
+    "--reverse",
+    "--quiet",
+    "--utc",
+    "--no-hostname",
+    "--identifier",
+    "--grep",
+    "--case-sensitive",
+    "--all",
+    "--full",
+    "--system",
+    "--user",
+    "--catalog",
+    "--list-boots",
+    "--facility",
+    "--cursor",
+    "--after-cursor",
+    "--show-cursor",
+    "--merge",
+    "--directory",
+    "--file",
+    "--machine",
+    "--no-tail",
+    "--disk-usage",
 ];
 const JOURNALCTL_SHORT: &str = "unpbkroqaSUtDxmMeNlc";
 
@@ -291,11 +419,15 @@ fn check_positional(program: &str, words: &[String]) -> Result<(), Refusal> {
 fn check_journalctl(words: &[String]) -> Result<(), Refusal> {
     for w in words.iter().filter(|w| w.starts_with('-') && w.len() > 1) {
         let ok = if let Some(long) = w.strip_prefix("--") {
-            JOURNALCTL_LONG.contains(&format!("--{}", long.split('=').next().unwrap_or(long)).as_str())
+            JOURNALCTL_LONG
+                .contains(&format!("--{}", long.split('=').next().unwrap_or(long)).as_str())
         } else {
             // `-u nginx`, `-n50`, `-xe`: первая буква — известный флаг; у
             // флага со значением остальное — значение.
-            w[1..].chars().next().is_some_and(|c| JOURNALCTL_SHORT.contains(c))
+            w[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| JOURNALCTL_SHORT.contains(c))
         };
         if !ok {
             return Err(Refusal::NotAllowed(format!("journalctl {w}")));
@@ -314,7 +446,7 @@ fn check_journalctl(words: &[String]) -> Result<(), Refusal> {
 /// Отдельная строка про `-f`: у `tail` и `journalctl` она означает «следить
 /// вечно». Команда ничего не портит, но никогда не заканчивается — а канал
 /// занят и агент ждёт ответа.
-const DANGEROUS_FLAGS: [&str; 19] = [
+const DANGEROUS_FLAGS: [&str; 20] = [
     "-exec",
     "-execdir",
     // `-ok` и `-okdir` — тот же `-exec`, только со своим вопросом в
@@ -339,6 +471,8 @@ const DANGEROUS_FLAGS: [&str; 19] = [
     "--command",
     "-f",
     "--follow",
+    // `find`: список каталогов из файла, строки которого попадают в ошибки.
+    "-files0-from",
     // `ss -K` рвёт установленные соединения. Команда читающая, флаг — нет.
     "-K",
     "--kill",
@@ -354,14 +488,26 @@ fn check_flags(program: &str, words: &[String]) -> Result<(), Refusal> {
             return Err(Refusal::DangerousFlag(name.to_string()));
         }
     }
+    check_program_flags(program, words)
+}
+
+/// Та же проверка только по своим флагам программы. Отдельно, потому что
+/// наблюдению (`tail -f`) общий список не подходит.
+pub(super) fn check_program_flags(program: &str, words: &[String]) -> Result<(), Refusal> {
     if let Some((_, long, short)) = PROGRAM_FLAGS.iter().find(|(p, _, _)| *p == program) {
         for word in words {
-            if let Some(l) = word.strip_prefix("--") {
-                let name = format!("--{}", l.split('=').next().unwrap_or(l));
-                if long.contains(&name.as_str()) {
-                    return Err(Refusal::DangerousFlag(name));
+            if word.starts_with("--") {
+                // Полное имя можно сократить: `--se=…` — это `--set`.
+                if let Some(flag) = long
+                    .iter()
+                    .find(|flag| super::secrets::is_long_flag(word, flag))
+                {
+                    return Err(Refusal::DangerousFlag(flag.to_string()));
                 }
-            } else if word.len() > 1 && word.starts_with('-') && word[1..].chars().any(|c| short.contains(c)) {
+            } else if word.len() > 1
+                && word.starts_with('-')
+                && word[1..].chars().any(|c| short.contains(c))
+            {
                 return Err(Refusal::DangerousFlag(word.clone()));
             }
         }
@@ -369,35 +515,89 @@ fn check_flags(program: &str, words: &[String]) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Чем на сервере запускается всё, что выполняется без подтверждения.
+///
+/// Текст команды идёт на вход `sh`, а не в строку запуска. Строку запуска
+/// разбирает оболочка входа, и правила кавычек у неё могут быть другими (fish,
+/// tcsh): проверка видела бы одну команду, а выполнялась бы другая. Здесь ей
+/// достаётся только эта постоянная строка, одинаковая для любой оболочки, а
+/// `sh` разбирает кавычки так же, как `shell_words`.
+pub const SH: &str = "/bin/sh -s";
+
+/// Одна проверенная команда для `SH`. `exec` — чтобы не держать лишнюю оболочку
+/// рядом с `tail -f`. Вход закрыт: иначе команда дочитала бы свой же текст.
+pub fn sh_single(command: &str) -> String {
+    format!("exec {command} </dev/null\n")
+}
+
+/// Строка самого приложения для `SH`: в ней бывает и `&&`.
+pub fn sh_line(line: &str) -> String {
+    format!("{{ {line}\n}} </dev/null\n")
+}
+
+/// Откуда разрешено звать программу по полному пути. Имя `find` само по себе
+/// ничего не говорит о файле `/tmp/x/find`.
+pub(super) const PROGRAM_DIRS: [&str; 6] = [
+    "/bin",
+    "/usr/bin",
+    "/sbin",
+    "/usr/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+];
+
+fn base_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Имя программы без каталога. Первое слово должно быть написано просто, без
+/// кавычек и `\`: тогда ясно, где оно кончается, при любом разборе.
+fn program_name<'a>(line: &str, head: &'a str) -> Result<&'a str, Refusal> {
+    if line.split_whitespace().next() != Some(head) {
+        return Err(Refusal::NotAllowed(head.to_string()));
+    }
+    match head.rsplit_once('/') {
+        None => Ok(head),
+        Some((dir, name)) if PROGRAM_DIRS.contains(&dir) => Ok(name),
+        Some(_) => Err(Refusal::NotAllowed(format!(
+            "{head} (пишите имя программы без пути)"
+        ))),
+    }
+}
+
 /// Можно ли выполнить без подтверждения.
 pub fn is_read_only(command: &str) -> Result<(), Refusal> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return Err(Refusal::Empty);
-    }
+    read_only_words(&simple_words(command)?)
+}
 
-    // Сцепление проверяется ПЕРВЫМ. Иначе список разрешённых обходится
-    // приписыванием второй команды через точку с запятой.
-    for (needle, name) in FORBIDDEN {
-        if trimmed.contains(needle) {
-            return Err(Refusal::Chaining(name));
-        }
-    }
-
-    reject_control_chars(trimmed)?;
-    let mut words = shell_words(trimmed)?.into_iter();
-    let head = words.next().ok_or(Refusal::Empty)?;
-    let rest: Vec<String> = words.collect();
+/// Та же проверка по готовым словам.
+///
+/// Строка разбирается один раз. Склеить слова обратно и разобрать снова нельзя:
+/// кавычка внутри слова во второй раз сцепит соседние слова в одно, и флаг,
+/// который увидит оболочка, проверка уже не увидит.
+pub(super) fn read_only_words(words: &[Word]) -> Result<(), Refusal> {
+    let (head, rest) = words.split_first().ok_or(Refusal::Empty)?;
 
     // Путь к программе не должен обходить список: /bin/rm — это rm.
-    let program = head.rsplit('/').next().unwrap_or(&head).to_string();
-    let program = program.as_str();
+    let program = base_name(&head.text);
+    if program == "du" && du_mask_may_become_flag(rest) {
+        return Err(Refusal::Chaining(
+            "маску, которая может раскрыться в ключ (напишите её с каталогом: ./*)",
+        ));
+    }
+    if program != "du" && rest.iter().any(|w| glob_may_become_flag(program, w)) {
+        return Err(Refusal::Chaining(
+            "маску, которая может раскрыться в ключ (возьмите её в кавычки)",
+        ));
+    }
+    let rest: Vec<String> = rest.iter().map(|w| w.text.clone()).collect();
+    let rest = rest.as_slice();
 
     // Флаги проверяются для ЛЮБОЙ команды, даже разрешённой: разрешать надо
     // команду вместе с допустимыми флагами, иначе `find` в списке означает
     // `-exec` в списке.
-    check_flags(program, &rest)?;
-    check_positional(program, &rest)?;
+    check_flags(program, rest)?;
+    check_positional(program, rest)?;
 
     if READ_ONLY.contains(&program) {
         return Ok(());
@@ -408,7 +608,7 @@ pub fn is_read_only(command: &str) -> Result<(), Refusal> {
         // без аргументов льёт весь журнал, но ничего не меняет — допустим,
         // а объём обрежется пределом вывода.
         if program == "journalctl" {
-            return check_journalctl(&rest);
+            return check_journalctl(rest);
         }
         // Подкоманда — ПЕРВОЕ слово, а не любое. Поиск «где-нибудь в строке»
         // открывал дыру размером с продукт: `docker exec -it c ps` содержит
@@ -468,7 +668,7 @@ const NEVER_TOUCH: [&str; 4] = [
 const NEVER_MOVE: [&str; 4] = ["/etc", "/etc/ssh", "/root", "/home"];
 
 /// Путь без лишних `/`, `.` и `..`. По буквам, без обращения к диску.
-fn plain_path(word: &str) -> String {
+pub(super) fn plain_path(word: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in word.split('/') {
         match part {
@@ -523,7 +723,7 @@ fn moves_access_away(program: &str, words: &[String]) -> Option<String> {
 /// Разбор нарочно грубый. Он не понимает кавычек и понимать не должен: цель
 /// не разобрать команду правильно, а не пропустить необратимое. Лишний
 /// кусок в проверке безвреден, пропущенный — нет.
-fn segments(command: &str) -> Vec<&str> {
+pub(super) fn segments(command: &str) -> Vec<&str> {
     command
         .split([';', '&', '|', '\n', '`', '(', ')'])
         .map(str::trim)
@@ -545,37 +745,23 @@ const SUDO_HARMLESS_FLAGS: [&str; 4] = ["-n", "-E", "-H", "--non-interactive"];
 /// Команда после `sudo`, если строка начинается с него.
 ///
 /// `None` — команда без `sudo`. Путь к программе не спасает: `/usr/bin/sudo`
-/// это тот же `sudo`.
-pub fn strip_sudo(command: &str) -> Option<Result<String, Refusal>> {
-    let trimmed = command.trim();
-    // Слова — после снятия кавычек: `sudo '-u' root …` это тот же `-u`.
-    let parsed = match shell_words(trimmed) {
-        Ok(w) => w,
-        Err(e) => return Some(Err(e)),
-    };
-    if let Err(e) = reject_control_chars(trimmed) {
-        return Some(Err(e));
-    }
-    let mut words = parsed.into_iter();
-    let head = words.next()?;
-    if head.rsplit('/').next().unwrap_or(&head) != "sudo" {
+/// это тот же `sudo`. Слова — после снятия кавычек: `sudo '-u' root …` это тот
+/// же `-u`.
+pub(super) fn strip_sudo(words: &[Word]) -> Option<Result<&[Word], Refusal>> {
+    let (head, mut rest) = words.split_first()?;
+    if base_name(&head.text) != "sudo" {
         return None;
     }
-
-    let mut rest: Vec<String> = Vec::new();
-    for word in words {
-        if word.starts_with('-') && rest.is_empty() {
-            if !SUDO_HARMLESS_FLAGS.contains(&word.as_str()) {
-                return Some(Err(Refusal::DangerousFlag(word)));
-            }
-            continue;
+    while let Some((flag, tail)) = rest.split_first().filter(|(w, _)| w.text.starts_with('-')) {
+        if !SUDO_HARMLESS_FLAGS.contains(&flag.text.as_str()) {
+            return Some(Err(Refusal::DangerousFlag(flag.text.clone())));
         }
-        rest.push(word);
+        rest = tail;
     }
     if rest.is_empty() {
         return Some(Err(Refusal::Empty));
     }
-    Some(Ok(rest.join(" ")))
+    Some(Ok(rest))
 }
 
 /// Флаги «следить за выводом»: единственное, что отличает наблюдение (#218)
@@ -587,6 +773,9 @@ pub fn strip_sudo(command: &str) -> Option<Result<String, Refusal>> {
 /// мешает `tail -F`. Цена известна и мала: `tail -F` через обычное чтение
 /// доработает до предела в 30 секунд и вернёт ошибку вместо вывода.
 const FOLLOW_FLAGS: [&str; 2] = ["-f", "--follow"];
+
+/// Команды, у которых есть слежение.
+const FOLLOWERS: [&str; 3] = ["tail", "journalctl", "docker"];
 
 /// Можно ли наблюдать за выводом этой команды (#218).
 ///
@@ -602,19 +791,28 @@ const FOLLOW_FLAGS: [&str; 2] = ["-f", "--follow"];
 pub fn is_read_only_for_follow(command: &str, allowed_sudo: &[String]) -> Result<(), Refusal> {
     // Сцепление проверяем до того, как что-то выбрасывать из строки: иначе
     // выброшенный флаг мог бы склеить две команды в одну безобидную с виду.
-    let trimmed = command.trim();
-    for (needle, name) in FORBIDDEN {
-        if trimmed.contains(needle) {
-            return Err(Refusal::Chaining(name));
-        }
-    }
-
-    reject_control_chars(trimmed)?;
-    let without_follow: Vec<String> = shell_words(trimmed)?
+    let words = simple_words(command)?;
+    // Только у команд, где `-f` и правда «следить»: у `date` и `grep` это
+    // «взять из файла», у `rm` — «не спрашивать», и снятый флаг скрыл бы это от
+    // проверки. С `sudo` смотрим на команду за ним.
+    let at = match words.first() {
+        Some(head) if base_name(&head.text) == "sudo" => words
+            .iter()
+            .skip(1)
+            .position(|w| !w.text.starts_with('-'))
+            .map_or(0, |i| i + 1),
+        _ => 0,
+    };
+    let follows = words
+        .get(at)
+        .is_some_and(|w| FOLLOWERS.contains(&base_name(&w.text)));
+    let without_follow: Vec<Word> = words
         .into_iter()
-        .filter(|w| !FOLLOW_FLAGS.contains(&w.as_str()))
+        .enumerate()
+        .filter(|(i, w)| !(follows && *i > at && FOLLOW_FLAGS.contains(&w.text.as_str())))
+        .map(|(_, w)| w)
         .collect();
-    is_read_only_for_host(&without_follow.join(" "), allowed_sudo)
+    words_allowed_for_host(&without_follow, allowed_sudo)
 }
 
 /// Можно ли выполнить без подтверждения, с учётом списка владельца для `sudo`.
@@ -631,27 +829,28 @@ pub fn is_read_only_for_follow(command: &str, allowed_sudo: &[String]) -> Result
 /// А вот сцепление и запреты проверяются всегда: `sudo ufw status; rm -rf /`
 /// не станет разрешённым оттого, что начало совпало со списком.
 pub fn is_read_only_for_host(command: &str, allowed_sudo: &[String]) -> Result<(), Refusal> {
-    let Some(stripped) = strip_sudo(command) else {
-        return is_read_only(command);
-    };
-
     // Сцепление проверяется до всего: иначе список обходится припиской.
-    let trimmed = command.trim();
-    for (needle, name) in FORBIDDEN {
-        if trimmed.contains(needle) {
-            return Err(Refusal::Chaining(name));
-        }
-    }
+    let words = simple_words(command)?;
+    words_allowed_for_host(&words, allowed_sudo)
+}
 
+/// Готовые слова против общего списка или, с `sudo`, списка владельца.
+///
+/// Строки владельца сравниваются тоже по словам: `cat "/a /b"` — это один файл,
+/// а не два из разрешённой строки. Маска в кавычках и без них — разные слова.
+fn words_allowed_for_host(words: &[Word], allowed_sudo: &[String]) -> Result<(), Refusal> {
+    let Some(stripped) = strip_sudo(words) else {
+        return read_only_words(words);
+    };
     let stripped = stripped?;
-    let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if allowed_sudo
         .iter()
-        .any(|allowed| allowed.split_whitespace().collect::<Vec<_>>().join(" ") == normalized)
+        .any(|allowed| split_words(allowed).is_ok_and(|line| line == stripped))
     {
         return Ok(());
     }
-    Err(Refusal::SudoNotAllowed(normalized))
+    let text: Vec<&str> = stripped.iter().map(|w| w.text.as_str()).collect();
+    Err(Refusal::SudoNotAllowed(text.join(" ")))
 }
 
 /// Разобрать список из настройки хоста.
@@ -666,6 +865,36 @@ pub fn sudo_allowlist(raw: Option<&str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Строка списка `sudo`, которую приложение всё равно не выполнит.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SudoLineProblem {
+    /// Номер строки в присланном списке, с нуля.
+    pub index: usize,
+    pub blocked_code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_arg: Option<String>,
+    pub blocked_reason: String,
+}
+
+/// Какие строки списка владельца не выполнятся никогда. Проверка — та же
+/// функция, что отказывает при запуске, и на той же строке: с `sudo` впереди.
+pub fn sudo_list_problems(lines: &[String]) -> Vec<SudoLineProblem> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let found = forbidden_detail(&format!("sudo {}", line.trim()))?;
+            Some(SudoLineProblem {
+                index,
+                blocked_code: found.code,
+                blocked_arg: found.arg,
+                blocked_reason: found.reason,
+            })
+        })
+        .collect()
+}
+
 /// То, что не выполняется ни с каким подтверждением.
 ///
 /// Проверяет **каждую** команду в строке, а не только первую: человек,
@@ -673,6 +902,17 @@ pub fn sudo_allowlist(raw: Option<&str>) -> Vec<String> {
 /// семнадцатом.
 pub fn is_forbidden_outright(command: &str) -> Option<String> {
     forbidden_detail(command).map(|f| f.reason)
+}
+
+/// То же для действия над путями без оболочки: переименование, удаление, запись
+/// по SFTP. Пробел, кавычка или `;` в имени файла — часть имени, поэтому слова
+/// проверяются готовыми, а строка для остальных проверок собирается в кавычках.
+pub fn is_path_action_forbidden(program: &str, paths: &[&str]) -> Option<String> {
+    let mut words = vec![program.to_string()];
+    words.extend(paths.iter().map(|p| p.to_string()));
+    let quoted: Vec<String> = paths.iter().map(|p| super::secrets::quote(p)).collect();
+    is_forbidden_outright(&format!("{program} {}", quoted.join(" ")))
+        .or_else(|| forbidden_words(&words, 0).map(|f| f.reason))
 }
 
 /// Запрет вместе с машинным видом причины.
@@ -683,14 +923,51 @@ pub fn is_forbidden_outright(command: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forbidden {
     pub reason: String,
-    /// `protected_path`, `never`, `device_write`, `delete_root`.
+    /// `protected_path`, `never`, `device_write`, `delete_root`, `secret_read`,
+    /// `secret_output`.
     pub code: &'static str,
-    /// Путь для `protected_path`, имя программы из таблицы для `never`.
+    /// Путь для `protected_path` и `secret_read`, имя программы из таблицы для
+    /// `never`, команда для `secret_output`.
     pub arg: Option<String>,
 }
 
 pub fn forbidden_detail(command: &str) -> Option<Forbidden> {
-    forbidden_depth(command, 0)
+    // Чтение секрета — первым: `sudo cat /etc/shadow` ничего не меняет, и отказ
+    // «изменение не выполняется» объяснял бы не то.
+    let secret = || {
+        super::secrets::refusal(command).map(|r| Forbidden {
+            reason: r.reason,
+            code: r.code,
+            arg: Some(r.arg),
+        })
+    };
+    // Унести `~/.ssh` — прежде всего потерять вход на сервер, а не прочитать ключи.
+    if loses_access(command, 0) {
+        return forbidden_depth(command, 0).or_else(secret);
+    }
+    secret().or_else(|| forbidden_depth(command, 0))
+}
+
+/// Есть ли в строке команда, которая уносит каталог, без которого не войти.
+fn loses_access(line: &str, depth: u8) -> bool {
+    if depth > MAX_NESTING {
+        return false;
+    }
+    segments(line).into_iter().any(|seg| {
+        let mut words = words_lossy(seg);
+        while let Some(head) = words.first() {
+            let program = head.rsplit('/').next().unwrap_or(head);
+            if moves_access_away(program, &words).is_some() {
+                return true;
+            }
+            match peel(&words) {
+                Some(Inner::Words(inner)) => words = inner,
+                Some(Inner::Line(inner)) => return loses_access(&inner, depth + 1),
+                None => return false,
+            }
+        }
+        false
+    })
 }
 
 /// Во сколько слоёв обёрток и `sh -c` заглядываем. Глубже — запрет: так не пишут.
@@ -751,6 +1028,8 @@ pub fn step_kind(command: &str) -> super::StepKind {
 
 /// Пути, правка которых меняет вход на сервер, сеть или запуск при загрузке.
 const TRUST_SENSITIVE_PATHS: &[&str] = &[
+    // Запись в /proc/sys меняет ядро на лету, в том числе sysrq-trigger.
+    "/proc/sys",
     "/etc/ssh",
     "sshd_config",
     "authorized_keys",
@@ -770,6 +1049,7 @@ const TRUST_SENSITIVE_PATHS: &[&str] = &[
     "/etc/network",
     "/etc/iptables",
     "/etc/ufw",
+    "/etc/sysctl",
     "/etc/nftables",
     "/etc/firewalld",
     "/etc/systemd/system",
@@ -782,17 +1062,77 @@ const TRUST_SENSITIVE_PATHS: &[&str] = &[
     "/etc/rc.local",
     "/etc/apt/sources.list",
     "/etc/yum.repos.d",
+    // «Защита» (#321): каталоги и имена, которыми пользуются протоколы
+    // приложения. Слово `darwaza` целиком добавлять нельзя: оно есть в путях
+    // обычных проектов.
+    "/etc/apt/apt.conf.d",
+    "/etc/fail2ban",
+    "darwaza-harden",
+    "darwaza-auto-upgrades",
+    "darwaza-rollback",
+    "darwaza-protect",
 ];
 
 /// Программы, которые в режиме доверия всё равно идут с вопросом: удаление,
 /// диски, питание, учётные записи, сеть и межсетевой экран.
 const TRUST_ALWAYS_ASK: &[&str] = &[
-    "rm", "rmdir", "shred", "dd", "truncate", "fdisk", "sfdisk", "parted", "wipefs", "mkswap",
-    "swapoff", "umount", "shutdown", "reboot", "poweroff", "halt", "init", "telinit", "iptables",
-    "ip6tables", "nft", "ufw", "firewall-cmd", "passwd", "chpasswd", "usermod", "userdel",
-    "deluser", "groupdel", "visudo", "crontab", "pkill", "killall", "kill", "ip", "ifconfig",
-    "ifdown", "ifup", "nmcli", "netplan", "unlink", "useradd", "adduser", "groupadd", "gpasswd",
-    "chage", "eval", "xargs", "sudoedit",
+    "rm",
+    "rmdir",
+    "shred",
+    "dd",
+    "truncate",
+    "fdisk",
+    "sfdisk",
+    "parted",
+    "wipefs",
+    "mkswap",
+    "swapoff",
+    "umount",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "halt",
+    "init",
+    "telinit",
+    "iptables",
+    "ip6tables",
+    "nft",
+    "ufw",
+    "firewall-cmd",
+    "passwd",
+    "chpasswd",
+    "usermod",
+    "userdel",
+    "deluser",
+    "groupdel",
+    "visudo",
+    "crontab",
+    "pkill",
+    "killall",
+    "kill",
+    "ip",
+    "ifconfig",
+    "ifdown",
+    "ifup",
+    "nmcli",
+    "netplan",
+    "wg",
+    "wg-quick",
+    "tailscale",
+    "zerotier-cli",
+    "ipsec",
+    "swanctl",
+    "cloudflared",
+    "unlink",
+    "useradd",
+    "adduser",
+    "groupadd",
+    "gpasswd",
+    "chage",
+    "eval",
+    "xargs",
+    "sudoedit",
+    "sysctl",
 ];
 
 /// Программы, после которых строка передаётся на исполнение: конвейер в них —
@@ -807,15 +1147,17 @@ const TRUST_INTERPRETERS: &[&str] = &[
 /// обёртки, и без неё (`| FOO=1 sh`).
 fn first_program(segment: &str) -> Option<String> {
     let lower = segment.to_lowercase();
-    let mut words = lower.split_whitespace().map(|w| w.trim_matches(['(', '{', ';']));
+    let mut words = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(['(', '{', ';']));
     let mut wrapper: Option<&'static str> = None;
     while let Some(w) = words.next() {
         if w.is_empty() {
             continue;
         }
-        let is_assignment = w
-            .split_once('=')
-            .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        let is_assignment = w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        });
         if is_assignment {
             continue;
         }
@@ -828,8 +1170,18 @@ fn first_program(segment: &str) -> Option<String> {
                 let takes_value = match active {
                     "sudo" | "doas" => matches!(
                         w,
-                        "-u" | "-g" | "-h" | "-p" | "-c" | "-d" | "-r" | "-t" | "--user"
-                            | "--group" | "--host" | "--prompt" | "--chdir"
+                        "-u" | "-g"
+                            | "-h"
+                            | "-p"
+                            | "-c"
+                            | "-d"
+                            | "-r"
+                            | "-t"
+                            | "--user"
+                            | "--group"
+                            | "--host"
+                            | "--prompt"
+                            | "--chdir"
                     ),
                     _ => matches!(w, "-u" | "-c" | "--unset" | "--chdir"),
                 };
@@ -854,7 +1206,7 @@ fn first_program(segment: &str) -> Option<String> {
 }
 
 /// Единицы systemd, остановка которых отрезает от сервера.
-const TRUST_CRITICAL_UNITS: &[&str] = &[
+pub(super) const TRUST_CRITICAL_UNITS: &[&str] = &[
     "ssh",
     "sshd",
     "networking",
@@ -864,7 +1216,27 @@ const TRUST_CRITICAL_UNITS: &[&str] = &[
     "ufw",
     "nftables",
     "iptables",
+    // Туннели и VPN: через них может идти само соединение Darwaza с сервером.
+    "tailscaled",
+    "wg-quick",
+    "openvpn",
+    "openvpn-server",
+    "openvpn-client",
+    "strongswan",
+    "strongswan-starter",
+    "zerotier-one",
+    "cloudflared",
 ];
+
+/// Единица из списка: `ssh`, `ssh.service`, `ssh.socket`, `wg-quick@wg0`.
+fn is_critical_unit(word: &str) -> bool {
+    let name = word
+        .strip_suffix(".service")
+        .or_else(|| word.strip_suffix(".socket"))
+        .unwrap_or(word);
+    let base = name.split('@').next().unwrap_or(name);
+    TRUST_CRITICAL_UNITS.contains(&base)
+}
 
 fn trust_words(text: &str) -> Vec<String> {
     text.to_lowercase()
@@ -886,6 +1258,10 @@ fn trust_words(text: &str) -> Vec<String> {
 pub fn trust_exempt(step: &str) -> Option<&'static str> {
     if step.contains("ВНИМАНИЕ") {
         return Some("warning");
+    }
+    // Закрытый файл: и запись, и чтение маской, и каталог целиком в архив.
+    if super::secrets::notice(step).is_some() {
+        return Some("secret_file");
     }
     // Склейка `r\m`, `'r''m'` даёт `rm`: смотрим на текст без кавычек и
     // обратных косых, как это сделала бы оболочка.
@@ -920,7 +1296,14 @@ pub fn trust_exempt(step: &str) -> Option<&'static str> {
     // Перенаправление записи: затирает файл, которого тут не видно. Привычное
     // `2>&1` и `>/dev/null` не в счёт.
     let mut redirect = lower.clone();
-    for harmless in ["2>&1", ">&2", "&>/dev/null", "2>/dev/null", ">/dev/null", "> /dev/null"] {
+    for harmless in [
+        "2>&1",
+        ">&2",
+        "&>/dev/null",
+        "2>/dev/null",
+        ">/dev/null",
+        "> /dev/null",
+    ] {
         redirect = redirect.replace(harmless, "");
     }
     if redirect.contains('>') {
@@ -996,7 +1379,10 @@ pub fn trust_exempt(step: &str) -> Option<&'static str> {
                 }
             }
             "find" => {
-                if rest.iter().any(|w| matches!(*w, "-delete" | "-exec" | "-execdir" | "-ok")) {
+                if rest
+                    .iter()
+                    .any(|w| matches!(*w, "-delete" | "-exec" | "-execdir" | "-ok"))
+                {
                     return Some("find_action");
                 }
             }
@@ -1023,8 +1409,7 @@ pub fn trust_exempt(step: &str) -> Option<&'static str> {
                 }
             }
             "git" => {
-                if rest.contains(&"clean")
-                    || (rest.contains(&"reset") && rest.contains(&"--hard"))
+                if rest.contains(&"clean") || (rest.contains(&"reset") && rest.contains(&"--hard"))
                 {
                     return Some("git_destructive");
                 }
@@ -1033,17 +1418,22 @@ pub fn trust_exempt(step: &str) -> Option<&'static str> {
                 if rest.iter().any(|w| {
                     matches!(
                         *w,
-                        "disable" | "enable" | "link" | "mask" | "isolate" | "poweroff" | "reboot"
-                            | "halt" | "kexec" | "rescue" | "emergency"
+                        "disable"
+                            | "enable"
+                            | "link"
+                            | "mask"
+                            | "isolate"
+                            | "poweroff"
+                            | "reboot"
+                            | "halt"
+                            | "kexec"
+                            | "rescue"
+                            | "emergency"
                     )
                 }) {
                     return Some("service_disable");
                 }
-                let critical = rest.iter().any(|w| {
-                    let unit = w.trim_end_matches(".service");
-                    TRUST_CRITICAL_UNITS.contains(&unit)
-                });
-                if critical {
+                if rest.iter().any(|w| is_critical_unit(w)) {
                     return Some("critical_service");
                 }
             }
@@ -1058,13 +1448,16 @@ pub fn trust_exempt(step: &str) -> Option<&'static str> {
 fn words_lossy(line: &str) -> Vec<String> {
     shell_words(line).unwrap_or_else(|_| {
         line.split_whitespace()
-            .map(|w| w.trim_matches(|c| matches!(c, '\'' | '"' | '\\')).to_string())
+            .map(|w| {
+                w.trim_matches(|c| matches!(c, '\'' | '"' | '\\'))
+                    .to_string()
+            })
             .collect()
     })
 }
 
 /// Что спрятано за обёрткой: оставшиеся слова или строка для оболочки.
-enum Inner {
+pub(super) enum Inner {
     Words(Vec<String>),
     Line(String),
 }
@@ -1073,7 +1466,14 @@ enum Inner {
 /// сколько позиционных слов пропустить)`. Значение флага — отдельное слово
 /// (`sudo -u root reboot`), и без таблицы `root` принимался бы за программу.
 const WRAPPERS: [(&str, &[&str], usize); 15] = [
-    ("sudo", &["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group", "--host", "--prompt", "--chdir"], 0),
+    (
+        "sudo",
+        &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group",
+            "--host", "--prompt", "--chdir",
+        ],
+        0,
+    ),
     ("doas", &["-u", "-C"], 0),
     ("env", &["-u", "-C", "--unset", "--chdir"], 0),
     ("nice", &["-n", "--adjustment"], 0),
@@ -1086,14 +1486,18 @@ const WRAPPERS: [(&str, &[&str], usize); 15] = [
     ("stdbuf", &["-i", "-o", "-e"], 0),
     ("timeout", &["-s", "-k", "--signal", "--kill-after"], 1),
     ("watch", &["-n", "-d", "--interval"], 0),
-    ("xargs", &["-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a"], 0),
+    (
+        "xargs",
+        &["-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a"],
+        0,
+    ),
     ("flock", &["-w", "-E", "--timeout"], 1),
 ];
 
 const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
 
 /// Если первое слово — обёртка, оболочка или `su -c`, вернуть то, что она запускает.
-fn peel(words: &[String]) -> Option<Inner> {
+pub(super) fn peel(words: &[String]) -> Option<Inner> {
     let head = words.first()?;
     let program = head.rsplit('/').next().unwrap_or(head);
 
@@ -1300,7 +1704,11 @@ mod tests {
     fn following_relaxes_the_follow_flag_and_nothing_else() {
         let none: Vec<String> = Vec::new();
 
-        for cmd in ["tail -f /var/log/app.log", "journalctl -u web -f"] {
+        for cmd in [
+            "tail -f /var/log/app.log",
+            "journalctl -u web -f",
+            "docker logs -f web",
+        ] {
             assert!(
                 is_read_only_for_follow(cmd, &none).is_ok(),
                 "{cmd} → {:?}",
@@ -1316,6 +1724,8 @@ mod tests {
         for cmd in [
             "rm -f /etc/passwd",
             "ss -f -K",
+            "date -f /tmp/notes",
+            "grep -f /tmp/notes /srv/a",
             "find / -f -delete",
             "tail -f /var/log/app.log; rm -rf /",
         ] {
@@ -1323,6 +1733,85 @@ mod tests {
                 is_read_only_for_follow(cmd, &none).is_err(),
                 "должно отвергаться: {cmd}"
             );
+        }
+    }
+
+    /// Первое слово в кавычках или по чужому пути: где оно кончается и что за
+    /// файл запустится, проверка не знает.
+    #[test]
+    fn the_program_name_must_be_written_plainly() {
+        let sudo = vec!["ufw status".to_string()];
+        for cmd in [
+            "'cat' /etc/hosts",
+            r"c\at /etc/hosts",
+            "\"x y/cat\" /etc/hosts",
+            "/tmp/x/find /srv",
+            "./ls",
+            "/tmp/sudo ufw status",
+            "'sudo' ufw status",
+        ] {
+            assert!(is_read_only_for_host(cmd, &sudo).is_err(), "{cmd}");
+            assert!(is_read_only_for_follow(cmd, &sudo).is_err(), "{cmd}");
+        }
+        for cmd in ["cat /etc/hosts", "/usr/bin/find /srv", "/usr/bin/sudo ufw status"] {
+            assert!(is_read_only_for_host(cmd, &sudo).is_ok(), "{cmd}");
+        }
+    }
+
+    /// Оболочке входа (sh, bash, zsh, fish) достаётся одна и та же строка без
+    /// единого знака, который они понимают по-разному.
+    #[test]
+    fn the_login_shell_never_sees_the_command() {
+        assert!(SH
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | ' ')));
+        assert_eq!(sh_single("cat /etc/hosts"), "exec cat /etc/hosts </dev/null\n");
+        assert_eq!(sh_line("nginx -t"), "{ nginx -t\n} </dev/null\n");
+    }
+
+    /// Проверка и `sh` должны видеть одни и те же слова. Настоящим `sh`, а не
+    /// по памяти: на расхождении разборов и держалась ошибка.
+    #[cfg(unix)]
+    #[test]
+    fn sh_reads_the_words_exactly_as_the_check_does() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        for line in [
+            "echo a  b",
+            r"echo a\ b 'c d' \'e",
+            r#"echo "a \" b" "c\d" "e\\f" 'g\'"#,
+            r"echo ''\'' x' '\'",
+            r"echo '\''x\'",
+            "echo 'a;b'\"c&d\"e",
+            "echo \"\" '' z",
+            r"echo 'it'\''s' (",
+            "echo кириллица 'и пробел'",
+        ] {
+            let Ok(expected) = shell_words(line) else {
+                // Не разобрали сами — до сервера команда не дойдёт.
+                continue;
+            };
+            let rest = line.split_once(' ').unwrap().1;
+            let mut child = Command::new("/bin/sh")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("set -- {rest}\nprintf '%s\\000' \"$@\"\n").as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let seen: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .split_terminator('\0')
+                .map(String::from)
+                .collect();
+            assert_eq!(seen, expected[1..], "{line}");
         }
     }
 
@@ -1480,10 +1969,19 @@ mod tests {
     fn access_removing_paths_are_protected_from_changes_but_readable() {
         // Ошибка в них не «портит данные», а лишает возможности войти и
         // исправить. Но читать их можно: это диагностика, а не изменение.
+        // Кроме тех, где лежат хэши паролей: ими занимается `secrets`.
         assert!(is_forbidden_outright("tee /etc/sudoers").is_some());
         assert!(
             is_forbidden_outright("cat /etc/passwd").is_none(),
             "чтение — не изменение"
+        );
+        assert_eq!(
+            forbidden_detail("cat /etc/shadow").map(|f| f.code),
+            Some("secret_read")
+        );
+        assert_eq!(
+            forbidden_detail("tee /etc/shadow").map(|f| f.code),
+            Some("protected_path")
         );
     }
 
@@ -1545,6 +2043,38 @@ mod tests {
             is_read_only("ss --kill state established"),
             Err(Refusal::DangerousFlag(_))
         ));
+    }
+
+    /// Ключи, которые берут имя файла или его строки из другого файла.
+    #[test]
+    fn flags_that_quote_another_file_are_refused() {
+        for cmd in [
+            "date --file=/tmp/notes",
+            "date --fi=/tmp/notes",
+            "date --se=2000-01-01",
+            "grep --file=/tmp/notes x",
+            "grep x --exclude-from=/tmp/notes -r /srv",
+            "file -m /tmp/notes /srv/a",
+            "file --files-from /tmp/notes",
+            "wc --files0-from=/tmp/notes",
+            "du --files0-from=/tmp/notes",
+            "find -files0-from /tmp/notes",
+            "ss -F /tmp/notes",
+        ] {
+            assert!(
+                matches!(is_read_only(cmd), Err(Refusal::DangerousFlag(_))),
+                "должно отвергаться: {cmd}"
+            );
+        }
+        for cmd in [
+            "grep -r --exclude=*.log --exclude-dir=node_modules x /srv",
+            "grep -rl --files-with-matches x /srv",
+            "du -sh --exclude=node_modules /srv/app",
+            "date +%s",
+            "file -b --mime-type /srv/a",
+        ] {
+            assert!(is_read_only(cmd).is_ok(), "должно проходить: {cmd}");
+        }
     }
 
     #[test]
@@ -1617,6 +2147,40 @@ mod sudo_tests {
             assert!(
                 is_read_only_for_host(command, &allowed()).is_err(),
                 "не должно проходить: {command}"
+            );
+        }
+    }
+
+    /// Экран предупреждает ровно о тех строках, которые отклонит запуск.
+    #[test]
+    fn lines_that_will_never_run_are_named() {
+        let lines: Vec<String> = [
+            "ufw status",
+            "  cat /etc/shadow ",
+            "",
+            "getent shadow",
+            "reboot",
+            "cat /etc/ssh/sshd_config",
+        ]
+        .map(String::from)
+        .to_vec();
+        let found: Vec<_> = sudo_list_problems(&lines)
+            .into_iter()
+            .map(|p| (p.index, p.blocked_code, p.blocked_arg))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, "secret_read", Some("/etc/shadow".to_string())),
+                (3, "secret_output", Some("getent shadow".to_string())),
+                (4, "never", Some("reboot".to_string())),
+            ]
+        );
+        for line in &lines {
+            assert_eq!(
+                is_forbidden_outright(&format!("sudo {}", line.trim())).is_some(),
+                !sudo_list_problems(std::slice::from_ref(line)).is_empty(),
+                "{line}"
             );
         }
     }
@@ -1887,7 +2451,7 @@ mod sudo_tests {
     #[test]
     fn sudo_flags_are_checked_after_unquoting() {
         assert!(matches!(
-            strip_sudo("sudo '-u' root id"),
+            strip_sudo(&split_words("sudo '-u' root id").unwrap()),
             Some(Err(Refusal::DangerousFlag(_)))
         ));
         assert!(is_read_only_for_host("sudo 'ufw' status", &["ufw status".to_string()]).is_ok());
@@ -1907,7 +2471,7 @@ mod trust_exempt_tests {
             "systemctl restart nginx",
             "systemctl reload nginx.service",
             "git pull --ff-only",
-            "записать /srv/app/.env",
+            "записать /srv/app/config.yml",
             "создать каталог web:/srv/app/releases",
             "переименовать web:/srv/app/a → /srv/app/b",
             "загрузить /home/u/build.tar.gz (12 МБ) → web:/srv/app/build.tar.gz",
@@ -1916,6 +2480,21 @@ mod trust_exempt_tests {
             "chmod +x /srv/app/run.sh",
         ] {
             assert_eq!(trust_exempt(step), None, "должно проходить: {step}");
+        }
+    }
+
+    /// Закрытый файл спрашивает всегда, даже при доверии.
+    #[test]
+    fn secret_files_keep_asking() {
+        for step in [
+            "записать /srv/app/.env",
+            "загрузить /home/u/.env (1 КБ) → web:/srv/app/.env",
+            "cp /srv/app/.env.production /srv/app/.env",
+            "docker compose --env-file /srv/app/.env up -d",
+            "cat /etc/nginx/conf.d/*",
+            "tar czf /srv/backup/etc.tgz /etc",
+        ] {
+            assert_eq!(trust_exempt(step), Some("secret_file"), "{step}");
         }
     }
 
@@ -1953,6 +2532,46 @@ mod trust_exempt_tests {
         ] {
             assert!(trust_exempt(step).is_some(), "должно спрашивать: {step}");
         }
+    }
+
+    /// Соединение Darwaza с сервером может идти через туннель: его перезапуск
+    /// отрезал бы вход.
+    #[test]
+    fn tunnels_and_vpn_keep_asking() {
+        for unit in TRUST_CRITICAL_UNITS {
+            for form in [
+                unit.to_string(),
+                format!("{unit}.service"),
+                format!("{unit}@x"),
+            ] {
+                for step in [
+                    format!("sudo systemctl restart {form}"),
+                    format!("systemctl reload {form}"),
+                    format!("service {form} stop"),
+                ] {
+                    // `ufw`, `iptables` и `wg-quick` ловятся раньше, как программы.
+                    assert!(trust_exempt(&step).is_some(), "должно спрашивать: {step}");
+                }
+            }
+        }
+        for step in [
+            "wg-quick down wg0",
+            "tailscale down",
+            "ipsec stop",
+            "swanctl --terminate --ike office",
+            "cloudflared service uninstall",
+        ] {
+            assert!(trust_exempt(step).is_some(), "должно спрашивать: {step}");
+        }
+        for step in [
+            "systemctl restart ssh.socket",
+            "systemctl restart tailscaled",
+            "systemctl restart wg-quick@wg0.service",
+        ] {
+            assert_eq!(trust_exempt(step), Some("critical_service"), "{step}");
+        }
+        assert_eq!(trust_exempt("systemctl restart nginx"), None);
+        assert_eq!(trust_exempt("systemctl restart postgresql@16-main"), None);
     }
 
     #[test]
@@ -2031,11 +2650,239 @@ mod trust_exempt_tests {
         }
     }
 
+    /// Параметры ядра (в том числе сетевые) в режиме доверия спрашивают всегда.
+    #[test]
+    fn kernel_parameters_always_ask() {
+        for step in [
+            "sysctl -w net.ipv4.ip_forward=0",
+            "sudo sysctl --system",
+            "echo 1 | sudo tee /etc/sysctl.d/90-x.conf",
+            "sed -i s/0/1/ /etc/sysctl.conf",
+            "echo 1 > /proc/sys/net/ipv4/ip_forward",
+            "echo b > /proc/sysrq-trigger",
+            "echo 1 | tee /proc/sys/kernel/sysrq",
+        ] {
+            assert!(trust_exempt(step).is_some(), "должно спрашивать: {step}");
+        }
+    }
+
+    /// Файлы и таймеры «Защиты» агент не трогает без вопроса ни одним способом:
+    /// ни записью, ни чтением, ни остановкой таймера отката.
+    #[test]
+    fn protection_files_and_timers_always_ask() {
+        for step in [
+            "cat /etc/ssh/sshd_config.d/01-darwaza-harden.conf",
+            "rm /etc/sysctl.d/90-darwaza-harden.conf",
+            "echo x | tee /etc/apt/apt.conf.d/52-darwaza-auto-upgrades",
+            "sed -i s/a/b/ /etc/apt/apt.conf.d/20auto-upgrades",
+            "systemctl stop darwaza-rollback-ssh.timer",
+            "systemctl disable --now darwaza-rollback-ssh.service",
+            "cp /run/darwaza-protect/x.prev /tmp/x",
+            "ls /run/darwaza-protect",
+            "touch /run/darwaza-protect.lock",
+            "systemctl restart fail2ban && cat /etc/fail2ban/jail.local",
+            "DARWAZA-HARDEN",
+        ] {
+            assert!(trust_exempt(step).is_some(), "должно спрашивать: {step}");
+        }
+    }
+
+    /// Слово `darwaza` само по себе — обычное имя проекта, и вопросов не добавляет.
+    #[test]
+    fn the_word_darwaza_alone_does_not_ask() {
+        for step in [
+            "ls /srv/darwaza",
+            "cat /home/user/darwaza/README",
+            "git -C /srv/darwaza status",
+        ] {
+            assert_eq!(trust_exempt(step), None, "должно проходить: {step}");
+        }
+    }
+
     #[test]
     fn a_warning_line_always_asks() {
         assert_eq!(
             trust_exempt("ВНИМАНИЕ: запись затронет автозапуск"),
             Some("warning")
         );
+    }
+}
+
+/// Проверено то же, что запущено: строка разбирается один раз.
+#[cfg(test)]
+mod single_parse_tests {
+    use super::*;
+
+    /// Кавычка внутри слова не прячет соседний флаг.
+    #[test]
+    fn a_quote_inside_a_word_does_not_hide_the_next_flag() {
+        for cmd in [
+            r#"find /srv -name "a'" -o -delete -name "'b""#,
+            r#"find /srv -name "a'" -o -exec sh -c "id" {} + -name "'b""#,
+            r"find /srv -name a\' -o -delete -name \'b",
+            r"find /srv -name 'a\' -delete",
+            r#"docker "--config=a'" run --rm alpine id "'" logs"#,
+            r#"journalctl "--unit=a'" --rotate "'x""#,
+        ] {
+            assert!(is_read_only(cmd).is_err(), "{cmd}");
+            assert!(is_read_only_for_host(cmd, &[]).is_err(), "{cmd}");
+            assert!(is_read_only_for_follow(cmd, &[]).is_err(), "{cmd}");
+        }
+        // Кавычки сами по себе наблюдению не мешают.
+        for cmd in [
+            r#"tail -f "/var/log/it's.log""#,
+            r"tail -f '/var/log/my app.log'",
+        ] {
+            assert!(is_read_only_for_follow(cmd, &[]).is_ok(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_sudo_list_is_compared_word_by_word() {
+        let list = vec![
+            "cat /var/log/a /var/log/b".to_string(),
+            "tail  '/var/log/my app.log'".to_string(),
+        ];
+        assert!(is_read_only_for_host("sudo cat /var/log/a  /var/log/b", &list).is_ok());
+        assert!(is_read_only_for_host("sudo tail \"/var/log/my app.log\"", &list).is_ok());
+        assert!(is_read_only_for_host("sudo cat \"/var/log/a /var/log/b\"", &list).is_err());
+        assert!(is_read_only_for_host("sudo tail /var/log/my app.log", &list).is_err());
+    }
+
+    #[test]
+    fn what_sh_would_change_after_the_check_is_refused() {
+        for cmd in [
+            // Дальше `#` оболочка не читает.
+            "cat /etc/hosts #x",
+            "ls # y",
+            // Неразрывный пробел: для `sh` это часть слова.
+            "cat\u{a0}/etc/hosts",
+            "ls /srv\u{3000}/etc",
+            // Файл с именем `-delete` рядом — и маска стала ключом.
+            "find ?delete",
+            "find *",
+            "find /srv [-]delete",
+            "ss -*",
+            // У `du` маска без каталога не проходит, какой бы хвост у неё ни был.
+            "du -sh *",
+            "du *",
+            "du ?otes",
+            "du *notes",
+            "du [a-z]*",
+            "du -*",
+            "du --e*",
+            "du /srv *",
+            "sudo du -sh *",
+            // Здесь `--` — значение ключа, а не конец ключей.
+            "du --exclude -- *",
+        ] {
+            assert!(is_read_only(cmd).is_err(), "{cmd}");
+            assert!(is_read_only_for_follow(cmd, &[]).is_err(), "{cmd}");
+        }
+        for cmd in [
+            "ls /srv/a#b",
+            "grep '#' /etc/hosts",
+            "find /srv -name '*'",
+            "find /var/log -name *.log",
+            "grep -r --include=*.py x /srv",
+            "du -sh ./*",
+            "du -sh /srv/*",
+            "du -sh -- *",
+            "du -- *",
+            "du -sh --exclude=*.log /srv",
+            "du -sh '*'",
+            "ls *",
+        ] {
+            assert!(is_read_only(cmd).is_ok(), "{cmd}");
+        }
+    }
+
+    /// С `sudo` флаг слежения снимается только у команд, которые умеют следить.
+    #[test]
+    fn following_with_sudo_looks_at_the_command_behind_it() {
+        let list = vec!["journalctl -u web".to_string(), "rm /srv/x".to_string()];
+        assert!(is_read_only_for_follow("sudo journalctl -u web -f", &list).is_ok());
+        assert!(is_read_only_for_follow("sudo -n journalctl -f -u web", &list).is_ok());
+        assert!(is_read_only_for_follow("sudo rm -f /srv/x", &list).is_err());
+        assert!(is_read_only_for_follow("sudo -f journalctl -u web", &list).is_err());
+    }
+
+    /// Имя файла целиком — один путь, какие бы знаки в нём ни стояли.
+    #[test]
+    fn a_path_is_checked_as_one_word() {
+        for paths in [
+            &["/etc", "/srv/x"][..],
+            &["/root/a'/../.ssh", "/srv/b'"],
+            &["/x;/../etc", "/srv/x"],
+            &["/a b/../home", "/srv/x"],
+        ] {
+            assert!(is_path_action_forbidden("mv", paths).is_some(), "{paths:?}");
+        }
+        assert!(is_path_action_forbidden("tee", &["/srv/a'/../../etc/sudoers"]).is_some());
+        assert!(is_path_action_forbidden("mv", &["/srv/it's.txt", "/srv/b c.txt"]).is_none());
+        assert!(is_path_action_forbidden("rm", &["/srv/old file"]).is_none());
+    }
+
+    /// Слова, которые увидит настоящий `sh`.
+    #[cfg(unix)]
+    fn words_in_sh(rest: &str) -> Vec<String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("set -- {rest}\nprintf '%s\\000' \"$@\"\n").as_bytes())
+            .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(String::from)
+            .collect()
+    }
+
+    /// Перебор: случайные кавычки и косые внутри слов. Что разобрали мы, то
+    /// видит и `sh`; что пропустило наблюдение, ничего не удаляет.
+    #[cfg(unix)]
+    #[test]
+    fn random_quoting_is_read_as_sh_reads_it() {
+        const PIECES: [&str; 14] = [
+            " ", " ", " ", "'", "'", "\"", "\"", "\\", "-delete", "-f", "-name", "a", "b", "\\'",
+        ];
+        // Свой счётчик, а не случайность: упавший случай повторится.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut parsed, mut passed) = (0, 0);
+        for _ in 0..1500 {
+            let length = 4 + next() % 14;
+            let tail: String = (0..length)
+                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .collect();
+            let line = format!("find /srv {tail}");
+            let Ok(expected) = shell_words(line.trim()) else {
+                continue;
+            };
+            parsed += 1;
+            let seen = words_in_sh(line.trim().strip_prefix("find ").unwrap());
+            assert_eq!(seen, expected[1..], "{line}");
+            if is_read_only_for_follow(&line, &[]).is_ok() {
+                passed += 1;
+                assert!(!seen.iter().any(|w| w == "-delete"), "{line}");
+            }
+        }
+        // Иначе перебор ничего не проверил.
+        assert!(parsed > 100 && passed > 10, "{parsed} {passed}");
     }
 }

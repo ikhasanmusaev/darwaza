@@ -4,6 +4,7 @@ import { errorText } from "../lib/errors";
 import { useI18n } from "vue-i18n";
 import { RefreshCw, CloudOff, Cloud, LogOut, KeyRound } from "lucide-vue-next";
 import RecoveryKeyDialog from "./RecoveryKeyDialog.vue";
+import SyncRefusedNotice from "./SyncRefusedNotice.vue";
 import { useSyncStore } from "../stores/sync";
 
 /**
@@ -43,8 +44,12 @@ const shownKey = ref<string | null>(null);
 
 /** Выпустить ключ восстановления. Пароль подтверждает, что это владелец. */
 async function issueRecovery() {
-  const key = await store.issueRecoveryKey(password.value);
-  password.value = "";
+  const key = await store.issueRecoveryKey(password.value, totpCode.value.trim());
+  totpCode.value = "";
+  // Не подошёл только код — пароль заново набирать незачем.
+  const onlyCode =
+    store.errorCode === "errors.masterTotpRequired" || store.errorCode === "errors.masterTotpWrong";
+  if (key || !onlyCode) password.value = "";
   if (key) {
     recoveryMode.value = null;
     shownKey.value = key;
@@ -70,6 +75,20 @@ async function recover() {
 
 const configured = computed(() => (store.status?.endpoint ?? "") !== "");
 const signedIn = computed(() => store.status?.signedIn === true);
+
+/**
+ * Проход, прерванный выходом из аккаунта, — не ошибка: человек сам вышел, и
+ * показывать ему «синхронизация прервана» незачем. Отмену узнаём по коду
+ * (#317): стор при ней ошибку не пишет вовсе, а здесь остаётся защита на
+ * случай, если код всё же придёт из другого действия. Текст не сравниваем —
+ * он зависит от языка.
+ */
+const CANCELLED = "errors.syncCancelled";
+const shownError = computed(() => (store.error && store.errorCode !== CANCELLED ? store.error : null));
+const lastError = computed(() => {
+  const code = store.status?.lastError;
+  return code && code !== CANCELLED ? code : null;
+});
 
 async function saveEndpoint() {
   await store.setEndpoint(endpoint.value);
@@ -111,11 +130,11 @@ async function submit() {
     <p class="text-xs text-on-surface-muted mb-3">{{ t("sync.description") }}</p>
 
     <div
-      v-if="store.error"
+      v-if="shownError"
       class="bg-danger-soft border border-danger/40 text-danger-text text-sm rounded px-3 py-2 mb-3"
       data-testid="sync-error"
     >
-      {{ store.error }}
+      {{ shownError }}
     </div>
 
     <!-- Адрес сервера. Обычному человеку он не нужен: подставлен наш.
@@ -170,11 +189,11 @@ async function submit() {
         </p>
 
         <p
-          v-if="store.status?.lastError"
+          v-if="lastError"
           class="text-xs text-warning-text mb-3"
           data-testid="sync-last-error"
         >
-          {{ t("sync.lastError", { error: errorText(store.status.lastError) }) }}
+          {{ t("sync.lastError", { error: errorText(lastError) }) }}
         </p>
 
         <p
@@ -190,6 +209,8 @@ async function submit() {
             })
           }}
         </p>
+
+        <SyncRefusedNotice />
 
         <label class="flex items-center gap-2 text-xs text-on-surface-muted mb-3">
           <input
@@ -244,6 +265,14 @@ async function submit() {
               class="w-full bg-surface border border-edge rounded px-3 py-2 text-sm mb-2 focus:outline-none focus:border-accent"
               @keydown.enter="issueRecovery"
             />
+            <input
+              v-model="totpCode"
+              data-testid="sync-recovery-totp"
+              autocomplete="one-time-code"
+              :placeholder="t('sync.totpOptional')"
+              class="w-full bg-surface border border-edge rounded px-3 py-2 text-sm mb-2 focus:outline-none focus:border-accent"
+              @keydown.enter="issueRecovery"
+            />
             <p class="text-xs text-warning-text mb-2">{{ t("sync.recoveryReplaces") }}</p>
             <div class="flex gap-2">
               <button
@@ -261,6 +290,7 @@ async function submit() {
                 @click="
                   recoveryMode = null;
                   password = '';
+                  totpCode = '';
                 "
               >
                 {{ t("form.cancel") }}
@@ -281,6 +311,10 @@ async function submit() {
 
       <!-- Не вошли: вход или регистрация. -->
       <div v-else data-testid="sync-signed-out">
+        <!-- Отказы видны и после выхода: пометка в боковой панели ведёт сюда,
+             а ядро отдаёт эти списки всегда. -->
+        <SyncRefusedNotice />
+
         <div class="flex gap-2 mb-3 text-xs">
           <button
             type="button"

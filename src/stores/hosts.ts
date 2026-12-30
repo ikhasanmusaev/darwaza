@@ -1,6 +1,12 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import { hostsApi, type Host, type HostInput } from "../api/hosts";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  hostsApi,
+  type Host,
+  type HostInput,
+  type HostMetaPayload,
+} from "../api/hosts";
 import { groupsApi, type Group, type GroupInput } from "../api/groups";
 
 function errMessage(e: unknown): string {
@@ -27,7 +33,25 @@ export const useHostsStore = defineStore("hosts", () => {
     return groupsById.value.get(groupId)?.name ?? null;
   }
 
+  /**
+   * Ядро сообщает о входе и о узнанной ОС (`host://meta`): обновляем хост без
+   * перечитывания списка. Подписка одна на всё время жизни окна.
+   */
+  let unlistenMeta: Promise<UnlistenFn> | null = null;
+  function subscribeMeta() {
+    unlistenMeta ??= listen<HostMetaPayload>("host://meta", (e) => {
+      const m = e.payload;
+      hosts.value = hosts.value.map((h) =>
+        h.id === m.hostId
+          ? { ...h, lastConnectedAt: m.lastConnectedAt, osId: m.osId }
+          : h,
+      );
+    });
+    return unlistenMeta;
+  }
+
   async function fetchAll() {
+    subscribeMeta().catch((e) => console.warn("host://meta не подписан", e));
     loading.value = true;
     error.value = null;
     try {

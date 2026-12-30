@@ -341,7 +341,7 @@ async fn losing_version_is_kept_under_a_new_identifier() {
         .await
         .expect("вставка");
 
-    let new_id = darwaza_lib::sync::keep_losing_version(&pool, "groups", contested)
+    let new_id = darwaza_lib::sync::keep_losing_version(&pool, "groups", contested, false)
         .await
         .expect("сохранение проигравшей");
 
@@ -375,7 +375,7 @@ async fn losing_version_is_kept_under_a_new_identifier() {
 async fn conflict_resolution_refuses_unknown_tables() {
     let pool = fresh_db().await;
     assert!(
-        darwaza_lib::sync::keep_losing_version(&pool, "settings", "x")
+        darwaza_lib::sync::keep_losing_version(&pool, "settings", "x", false)
             .await
             .is_err(),
         "таблица не синхронизируется — операция не должна проходить"
@@ -530,6 +530,7 @@ async fn incoming_group_is_created_and_not_echoed_back() {
         7,
         &nonce,
         &blob,
+        None,
     )
     .await
     .expect("применение");
@@ -563,6 +564,7 @@ async fn incoming_record_updates_instead_of_duplicating() {
             revision,
             &nonce,
             &blob,
+            None,
         )
         .await
         .expect("применение");
@@ -598,6 +600,7 @@ async fn host_reference_to_group_resolves_to_local_id() {
         1,
         &n,
         &b,
+        None,
     )
     .await
     .expect("группа");
@@ -615,6 +618,7 @@ async fn host_reference_to_group_resolves_to_local_id() {
         1,
         &n,
         &b,
+        None,
     )
     .await
     .expect("хост");
@@ -658,6 +662,7 @@ async fn host_arriving_before_its_group_is_still_accepted() {
         1,
         &n,
         &b,
+        None,
     )
     .await
     .expect("хост должен приняться и без группы");
@@ -686,6 +691,7 @@ async fn wrong_key_does_not_write_anything() {
         1,
         &nonce,
         &blob,
+        None,
     )
     .await;
     assert!(result.is_err(), "чужой ключ не должен расшифровать");
@@ -702,23 +708,6 @@ async fn wrong_key_does_not_write_anything() {
 // ─────────────────────────────────────────────────────────────────────────
 
 use darwaza_lib::sync::FirstSyncChoice;
-
-#[tokio::test]
-async fn asks_only_when_there_is_something_to_lose() {
-    // На чистом устройстве вопрос неуместен и только пугает.
-    assert!(
-        !darwaza_lib::sync::should_ask_before_first_sync(0, 0),
-        "нечего терять — спрашивать не о чем"
-    );
-    assert!(
-        darwaza_lib::sync::should_ask_before_first_sync(0, 5),
-        "есть локальные записи и не было синхронизации — надо спросить"
-    );
-    assert!(
-        !darwaza_lib::sync::should_ask_before_first_sync(137, 5),
-        "синхронизация уже шла — вопрос задан однажды и больше не задаётся"
-    );
-}
 
 #[tokio::test]
 async fn replacing_local_also_clears_the_journal() {
@@ -744,6 +733,58 @@ async fn replacing_local_also_clears_the_journal() {
         .await
         .expect("подсчёт");
     assert_eq!(journal, 0, "журнал должен быть пуст, иначе удаления уедут");
+}
+
+async fn add_fingerprint(pool: &sqlx::SqlitePool) {
+    sqlx::query(
+        "INSERT INTO known_hosts (hostname, key_type, fingerprint, sync_id) \
+         VALUES ('srv.example:22', 'ssh-ed25519', 'SHA256:aaa', '33330000-0000-4000-8000-000000000000')",
+    )
+    .execute(pool)
+    .await
+    .expect("вставка отпечатка");
+}
+
+#[tokio::test]
+async fn replacing_local_keeps_fingerprints_and_does_not_queue_them() {
+    // Решение о ключах серверов принимает человек, а не выбор «заменить» (#313).
+    let pool = fresh_db().await;
+    add_fingerprint(&pool).await;
+    sqlx::query("INSERT INTO groups (name, sort_order, sync_id) VALUES ('Prod', 0, ?1)")
+        .bind("22220000-0000-4000-8000-000000000000")
+        .execute(&pool)
+        .await
+        .expect("вставка");
+
+    let removed = darwaza_lib::sync::apply_first_sync_choice(&pool, FirstSyncChoice::ReplaceLocal)
+        .await
+        .expect("замена");
+    assert_eq!(removed, 1, "отпечаток не считается удалённым");
+
+    let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM known_hosts")
+        .fetch_one(&pool)
+        .await
+        .expect("подсчёт");
+    assert_eq!(keys, 1, "отпечаток на месте");
+    let pending = darwaza_lib::sync::pending(&pool, 100)
+        .await
+        .expect("выборка");
+    assert!(pending.is_empty(), "и в очереди отправки его нет");
+}
+
+#[tokio::test]
+async fn only_fingerprints_means_no_first_sync_question() {
+    let pool = fresh_db().await;
+    add_fingerprint(&pool).await;
+    assert_eq!(
+        darwaza_lib::sync::local_record_count(&pool)
+            .await
+            .expect("счёт"),
+        0
+    );
+    assert!(!darwaza_lib::sync::should_ask_before_first_sync(&pool)
+        .await
+        .expect("вопрос"));
 }
 
 #[tokio::test]
@@ -884,6 +925,7 @@ async fn a_host_survives_the_round_trip_through_the_server() {
         4,
         &nonce,
         &blob,
+        None,
     )
     .await
     .unwrap();
@@ -1312,4 +1354,52 @@ async fn rekey_skips_a_device_that_never_synced() {
         .await
         .expect("счёт");
     assert_eq!(dirty, 0, "курсор нулевой — переезжать нечему");
+}
+
+/// М4: запись, изменённая после чтения номера, не затирается пришедшей версией.
+#[tokio::test]
+async fn a_stale_sequence_number_stops_the_application_and_keeps_the_edit() {
+    let pool = fresh_db().await;
+    let sync_id = "cccccccc-1111-4111-8111-cccccccccccc";
+    let (nonce, blob) = sealed(serde_json::json!({ "name": "С сервера", "sortOrder": 1 }));
+    let keys = darwaza_lib::sync::RecordKeys::only(KEY);
+    darwaza_lib::sync::apply_record(&pool, &keys, "groups", sync_id, 1, &nonce, &blob, None)
+        .await
+        .expect("первое применение");
+    let seen = darwaza_lib::sync::journal_seq(&pool, "groups", sync_id)
+        .await
+        .expect("номер");
+
+    // Человек правит запись уже после того, как номер был прочитан.
+    sqlx::query("UPDATE groups SET name = 'Моя правка' WHERE sync_id = ?1")
+        .bind(sync_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (nonce2, blob2) = sealed(serde_json::json!({ "name": "Новая с сервера", "sortOrder": 1 }));
+    let outcome = darwaza_lib::sync::apply_record(
+        &pool,
+        &keys,
+        "groups",
+        sync_id,
+        2,
+        &nonce2,
+        &blob2,
+        Some(seen),
+    )
+    .await
+    .expect("применение");
+    assert_eq!(outcome, darwaza_lib::sync::Applied::Changed);
+
+    let name: String = sqlx::query_scalar("SELECT name FROM groups WHERE sync_id = ?1")
+        .bind(sync_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "Моя правка", "правка не затёрта");
+    let (_, dirty, _) = journal_row(&pool, "groups", sync_id)
+        .await
+        .expect("журнал");
+    assert_eq!(dirty, 1, "правка по-прежнему ждёт отправки");
 }

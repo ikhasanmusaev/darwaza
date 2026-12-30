@@ -12,6 +12,7 @@ import {
 import { KeyRound, Copy, Check, Download } from "lucide-vue-next";
 import { onboardingApi } from "../api/onboarding";
 import { errorText } from "../lib/errors";
+import { useGateFlag } from "../lib/gates";
 
 const props = withDefaults(
   defineProps<{
@@ -26,6 +27,9 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+// Пока ключ восстановления на экране, вопросы ждут: это окно выше их всех,
+// и вопрос под ним был бы не виден, а щелчки принимал бы.
+useGateFlag("recoveryKey", () => true);
 const saved = ref(false);
 const understood = ref(false);
 const copied = ref(false);

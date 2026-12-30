@@ -12,6 +12,9 @@ import {
 import { ShieldCheck } from "lucide-vue-next";
 import { useAuthPromptStore } from "../stores/auth_prompt";
 import { errorText } from "../lib/errors";
+import { useFreshLock, useQueueGap } from "../lib/freshLock";
+import { gateShown } from "../lib/gates";
+import { clip, pushNote } from "../lib/notifyCenter";
 
 /**
  * Диалог интерактивной аутентификации (#153).
@@ -28,22 +31,54 @@ const error = ref<string | null>(null);
 
 const prompt = computed(() => store.current());
 
+/** Порядковый номер запроса: у запросов одной сессии её номер общий. */
+const promptSeq = ref<number | undefined>(undefined);
+let seq = 0;
+
 watch(
   prompt,
   (p) => {
     answers.value = p ? p.prompts.map(() => "") : [];
     error.value = null;
+    promptSeq.value = p ? ++seq : undefined;
   },
   { immediate: true },
 );
 
-async function submit() {
+/**
+ * Следующий запрос встаёт в то же окно с пустыми полями: второй Enter или
+ * щелчок двойного нажатия отправил бы на него пустой ответ, и вход сорвался
+ * бы. Отправка не принимается первые мгновения после появления каждого запроса;
+ * «Отмена» работает сразу.
+ */
+const gap = useQueueGap(() => promptSeq.value);
+/** Запрос на экране: не пауза и не под экраном разблокировки. */
+const open = computed(() => prompt.value !== null && !gap.value && !gateShown.value);
+const { locked: submitLocked, allows: submitAllowed } = useFreshLock(
+  () => (open.value ? promptSeq.value : undefined),
+  { secondPress: true },
+);
+
+/** Отметка в истории: спрашивали и что ответили. Введённого в ней нет. */
+function decisionNote(hostname: string, answered: boolean) {
+  pushNote({
+    kind: "authDecision",
+    group: "server",
+    level: "info",
+    toast: false,
+    title: { key: answered ? "notify.authAnswered" : "notify.authCancelled", params: { host: clip(hostname, 60) } },
+  });
+}
+
+async function submit(event?: Event) {
   const p = prompt.value;
   if (!p || busy.value) return;
+  if (!submitAllowed(event)) return;
   busy.value = true;
   error.value = null;
   try {
     await store.submit(p.sessionId, [...answers.value]);
+    decisionNote(p.hostname, true);
   } catch (e) {
     error.value = errorText(e);
   } finally {
@@ -58,6 +93,7 @@ async function cancel() {
   if (!p) return;
   try {
     await store.cancel(p.sessionId);
+    decisionNote(p.hostname, false);
   } catch (e) {
     error.value = errorText(e);
   }
@@ -65,9 +101,16 @@ async function cancel() {
 </script>
 
 <template>
-  <AlertDialogRoot :open="prompt !== null">
+  <!-- Пауза между вопросами: слой берёт на себя щелчок, пришедший вдогонку.
+       В body и выше других окон; pointer-events-auto — потому что открытое
+       рядом модальное окно выключает щелчки у всего body. -->
+  <Teleport to="body">
+    <div v-if="gap" data-testid="question-gap" class="fixed inset-0 z-[85] bg-scrim pointer-events-auto" />
+  </Teleport>
+  <!-- Монтируется при открытии: окно, открытое позже, встаёт в body последним и рисуется поверх остальных. -->
+  <AlertDialogRoot v-if="open" :open="true">
     <AlertDialogPortal>
-      <AlertDialogOverlay class="fixed inset-0 bg-scrim z-40" />
+      <AlertDialogOverlay class="fixed inset-0 bg-scrim z-50" />
       <AlertDialogContent
         v-if="prompt"
         data-testid="auth-prompt-dialog"
@@ -118,6 +161,7 @@ async function cancel() {
             data-testid="auth-prompt-submit"
             class="px-3 py-1.5 text-sm rounded bg-accent hover:bg-accent-hover active:bg-accent-active text-on-accent disabled:opacity-60"
             :disabled="busy"
+            :aria-disabled="submitLocked"
             @click="submit"
           >
             {{ busy ? t("common.saving") : t("authPrompt.submit") }}

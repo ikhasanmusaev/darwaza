@@ -78,6 +78,15 @@ pub enum SessionCmd {
         limit: ExecLimit,
         responder: oneshot::Sender<Result<ExecResult, String>>,
     },
+    /// Выполнить команду, подав ей данные на вход, и закрыть вход (К5 «Защиты»:
+    /// скрипт идёт на `/bin/sh -s`, перед ним — пароль sudo). Данные затираются
+    /// после отправки. Всё остальное — как у `Exec`.
+    ExecScript {
+        command: String,
+        stdin: zeroize::Zeroizing<Vec<u8>>,
+        limit: ExecLimit,
+        responder: oneshot::Sender<Result<ExecResult, String>>,
+    },
     /// Открыть `direct-tcpip` канал до `host:port` со стороны сервера (#130).
     ///
     /// Как и `OpenSftp`, идёт через mpsc, потому что `Handle` живёт внутри
@@ -134,6 +143,30 @@ pub enum SessionStatus {
     Failed,
 }
 
+impl SessionStatus {
+    /// Сессия открыта или открывается.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::Authenticating | Self::PtyOpening | Self::Connected
+        )
+    }
+}
+
+/// Почему сессия закрылась (поле `reason` у статуса `CLOSED`). По нему окно
+/// решает, переподключаться ли: человека и завершившуюся оболочку не
+/// догоняем, обрыв — лечим.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// Человек попросил отключение.
+    Person,
+    /// Оболочка или канал завершились сами (`exit`, Ctrl+D).
+    Shell,
+    /// Связь оборвалась или причина неизвестна.
+    Lost,
+}
+
 /// События в сторону UI. Сериализуются как Tauri-payload по тегу `event`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -144,6 +177,9 @@ pub enum SessionEvent {
         status: SessionStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Только у `CLOSED`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<CloseReason>,
     },
     #[serde(rename_all = "camelCase")]
     Data { session_id: Uuid, chunk: Vec<u8> },
@@ -161,7 +197,15 @@ pub struct SessionHandle {
     /// Соединение только для файлов (экран SFTP): без терминала и оболочки.
     /// Во вкладки и в список «активных сессий» не попадает.
     pub files_only: bool,
+    /// Открыл агент или сама программа: вкладки у такого соединения нет.
+    pub background: bool,
     pub status: SessionStatus,
+    /// Куда и кем подключились на самом деле (запись хоста потом могут править).
+    pub address: String,
+    pub user: String,
+    /// Чем вошли на целевой сервер; `None`, пока вход не завершён. Это знает
+    /// ядро, а не сервер (#321, К2).
+    pub login: Option<super::login_method::LoginMethod>,
     pub cmd_tx: mpsc::Sender<SessionCmd>,
 }
 
@@ -197,13 +241,24 @@ pub enum ExecLimit {
     Fail(std::time::Duration),
     /// Не уложилась — отдать собранное.
     Collect(std::time::Duration),
+    /// Шаг подтверждённого плана: не уложился — ошибка, как у `Fail`, но на
+    /// пределе вывода канал не закрывается, команда дочитывается до конца
+    /// (лишний вывод отбрасывается). Закрытый канал убил бы `tar`, `rsync` или
+    /// `docker build` сигналом посреди изменения.
+    Step(std::time::Duration),
 }
 
 impl ExecLimit {
     pub fn duration(&self) -> std::time::Duration {
         match self {
-            ExecLimit::Fail(d) | ExecLimit::Collect(d) => *d,
+            ExecLimit::Fail(d) | ExecLimit::Collect(d) | ExecLimit::Step(d) => *d,
         }
+    }
+
+    /// Закрывать ли канал, когда вывод дошёл до предела. Только у читающих
+    /// команд и аудита: им незачем слушать дальше. Шаг плана дочитывается.
+    pub fn closes_on_output_limit(&self) -> bool {
+        !matches!(self, ExecLimit::Step(_))
     }
 }
 
@@ -217,5 +272,19 @@ mod sudo_password_tests {
         let secret = SudoPassword::new("hunter2-секрет".to_string());
         assert!(!format!("{secret:?}").contains("hunter2"));
         assert_eq!(&secret.stdin_line()[..], "hunter2-секрет\n".as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod exec_limit_tests {
+    use super::*;
+
+    /// Шаг плана на пределе вывода не закрывается, чтение и аудит — закрываются.
+    #[test]
+    fn only_a_plan_step_reads_to_the_end() {
+        let d = std::time::Duration::from_secs(1);
+        assert!(ExecLimit::Fail(d).closes_on_output_limit());
+        assert!(ExecLimit::Collect(d).closes_on_output_limit());
+        assert!(!ExecLimit::Step(d).closes_on_output_limit());
     }
 }

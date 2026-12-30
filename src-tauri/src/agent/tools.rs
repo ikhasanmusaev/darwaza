@@ -16,10 +16,12 @@
 //! приложению, а не к учётным данным.
 
 use super::{
-    classify_steps, diff, runnable_prefix, safety, transfer, AgentHandler, AgentResponse,
+    classify_steps, diff, runnable_prefix, safety, secrets, transfer, AgentHandler, AgentResponse,
     PendingPlan, PlanStep, PlanVerdict, CALLER,
 };
 use crate::ssh::session::{ExecLimit, SessionCmd};
+use super::queue::{self, Entry, Job, JobView, Owner, RunGuard, Turn};
+use super::weight::{self, Weight};
 use crate::AppState;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -53,6 +55,20 @@ pub(crate) async fn log_action(
     exit_code: Option<i64>,
     note: Option<&str>,
 ) {
+    log_action_checked(db, host, action, detail, outcome, exit_code, note).await;
+}
+
+/// То же, но с ответом «записано ли». Нужен там, где действие нельзя делать
+/// без следа: проход без вопроса не должен идти, если о нём не осталось записи.
+pub(crate) async fn log_action_checked(
+    db: &sqlx::SqlitePool,
+    host: Option<&str>,
+    action: &str,
+    detail: Option<&str>,
+    outcome: &str,
+    exit_code: Option<i64>,
+    note: Option<&str>,
+) -> bool {
     let result = sqlx::query(
         "INSERT INTO agent_log (host, action, detail, outcome, exit_code, note) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -66,9 +82,10 @@ pub(crate) async fn log_action(
     .execute(db)
     .await;
 
-    if let Err(e) = result {
+    if let Err(e) = &result {
         tracing::warn!(target: "agent", "не удалось записать действие в журнал: {e}");
     }
+    result.is_ok()
 }
 
 /// Строка выборки хостов: имя, группа, описание.
@@ -171,7 +188,7 @@ impl Tools {
         // включая проверку отпечатка сервера: агент не должен получать
         // послаблений, которых нет у человека.
         let response =
-            crate::commands::ssh_connect(self.state(), self.app.clone(), host_id).await?;
+            crate::commands::ssh_connect(self.state(), self.app.clone(), host_id, None).await?;
         Ok(response.session_id)
     }
 
@@ -253,25 +270,12 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let (tx, rx) = oneshot::channel();
-        if let Err(e) = self
-            .state()
-            .ssh
-            .send_cmd(
-                session_id,
-                SessionCmd::Exec {
-                    command: command.to_string(),
-                    limit: ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_READ),
-                    responder: tx,
-                },
-            )
+        let limit = ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_READ);
+        match self
+            .exec_reading(session_id, &host_name, "run", command, limit)
             .await
         {
-            return AgentResponse::failed(e);
-        }
-
-        match rx.await {
-            Ok(Ok(result)) => {
+            Ok((result, note)) => {
                 log_action(
                     &self.state().db,
                     Some(&host_name),
@@ -286,11 +290,143 @@ impl Tools {
                     target: "agent",
                     "выполнено на {host_name}: {command} → код {:?}", result.exit_code
                 );
-                AgentResponse::ok(serde_json::to_value(result).unwrap_or_default())
+                AgentResponse::ok(with_note(result, note))
             }
-            Ok(Err(e)) => AgentResponse::failed(e),
-            Err(_) => AgentResponse::failed("сессия закрылась до ответа"),
+            Err(e) => AgentResponse::failed(e),
         }
+    }
+
+    /// Выполнить читающую команду. Если она печатает файлы, сперва узнать у
+    /// сервера, какие именно, и запустить ровно проверенное.
+    async fn exec_reading(
+        &self,
+        session_id: Uuid,
+        host_name: &str,
+        action: &str,
+        command: &str,
+        limit: ExecLimit,
+    ) -> Result<(crate::ssh::session::ExecResult, Option<String>), String> {
+        match self.read_checked(session_id, command, limit).await {
+            Ok(done) => Ok(done),
+            Err(ReadFail::Failed(e)) => Err(e),
+            Err(ReadFail::Refused(reason)) => {
+                log_action(
+                    &self.state().db,
+                    Some(host_name),
+                    action,
+                    Some(command),
+                    "refused",
+                    None,
+                    Some(&reason),
+                )
+                .await;
+                Err(reason)
+            }
+        }
+    }
+
+    /// То же без записи отказа в журнал: шаг плана записывает сам план.
+    async fn read_checked(
+        &self,
+        session_id: Uuid,
+        command: &str,
+        limit: ExecLimit,
+    ) -> Result<(crate::ssh::session::ExecResult, Option<String>), ReadFail> {
+        // Проверялась строка без краёв — она же и запускается.
+        let command = command.trim();
+        let Some(probe) = secrets::probe(command).map_err(ReadFail::Refused)? else {
+            let mut result = self
+                .exec_script(session_id, &safety::sh_single(command), limit)
+                .await
+                .map_err(ReadFail::Failed)?;
+            secrets::clean_result(command, &mut result);
+            return Ok((result, None));
+        };
+        let answer = self
+            .exec_script(
+                session_id,
+                &probe.script,
+                ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_READ),
+            )
+            .await
+            .map_err(ReadFail::Failed)?;
+        let checked = probe.check(&answer).map_err(ReadFail::Refused)?;
+        let mut result = self
+            .exec_script(session_id, &checked.script, limit)
+            .await
+            .map_err(ReadFail::Failed)?;
+        checked.explain(&mut result);
+        secrets::clean_result(command, &mut result);
+        Ok((result, checked.note))
+    }
+
+    /// Выполнить скрипт: он идёт на вход `sh`, оболочка входа его не разбирает.
+    async fn exec_script(
+        &self,
+        session_id: Uuid,
+        script: &str,
+        limit: ExecLimit,
+    ) -> Result<crate::ssh::session::ExecResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.state()
+            .ssh
+            .send_cmd(
+                session_id,
+                SessionCmd::ExecScript {
+                    command: safety::SH.to_string(),
+                    stdin: zeroize::Zeroizing::new(script.as_bytes().to_vec()),
+                    limit,
+                    responder: tx,
+                },
+            )
+            .await?;
+        rx.await
+            .map_err(|_| "сессия закрылась до ответа".to_string())?
+    }
+
+    /// Настоящий путь файла, который можно отдать агенту, или готовый отказ.
+    ///
+    /// Имя проверяется и то, что назвали, и то, куда оно ведёт.
+    async fn readable(
+        &self,
+        sftp: &russh_sftp::client::SftpSession,
+        host_name: &str,
+        action: &str,
+        path: &str,
+    ) -> Result<String, AgentResponse> {
+        // По написанному отказываем до обращения к серверу.
+        if let Some(what) = secrets::secret_file(path) {
+            return Err(self.refuse_secret(host_name, action, path, what).await);
+        }
+        let real = transfer::real_path(sftp, path)
+            .await
+            .map_err(AgentResponse::failed)?;
+        match secrets::secret_file(&real) {
+            Some(what) => Err(self.refuse_secret(host_name, action, path, what).await),
+            None => Ok(real),
+        }
+    }
+
+    /// Отказ за чтение закрытого файла — с записью в журнал.
+    async fn refuse_secret(
+        &self,
+        host_name: &str,
+        action: &str,
+        path: &str,
+        what: &str,
+    ) -> AgentResponse {
+        let reason = secrets::read_reason(path, what);
+        log_action(
+            &self.state().db,
+            Some(host_name),
+            action,
+            Some(path),
+            "refused",
+            None,
+            Some(&reason),
+        )
+        .await;
+        AgentResponse::failed(reason)
     }
 
     /// Прочитать файл по SFTP.
@@ -322,10 +458,16 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
+        let real = match self.readable(&sftp, &host_name, "read", path).await {
+            Ok(real) => real,
+            Err(r) => return r,
+        };
+
         // Размер проверяем ДО чтения: файл на гигабайт иначе уедет в память,
-        // а оттуда в контекст агента.
-        if let Ok(meta) = sftp.metadata(path.to_string()).await {
-            if let Some(size) = meta.size {
+        // а оттуда в контекст агента. Устройства и каналы не читаем: у них нет
+        // ни размера, ни конца.
+        match transfer::remote_kind(&sftp, &real).await {
+            Ok(Some((russh_sftp::protocol::FileType::File, size))) => {
                 if size > FILE_READ_LIMIT {
                     return AgentResponse::failed(format!(
                         "файл больше {} КБ ({size} байт): прочитайте нужную часть командой",
@@ -333,9 +475,12 @@ impl Tools {
                     ));
                 }
             }
+            Ok(Some(_)) => return AgentResponse::failed(format!("это не обычный файл: {path}")),
+            Ok(None) => return AgentResponse::failed(format!("на сервере нет файла: {path}")),
+            Err(e) => return AgentResponse::failed(e),
         }
 
-        match sftp.read(path.to_string()).await {
+        match sftp.read(real).await {
             Ok(bytes) => {
                 log_action(
                     &self.state().db,
@@ -351,7 +496,7 @@ impl Tools {
                 AgentResponse::ok(serde_json::json!({
                     // Двоичный файл не должен рушить ответ: заменяем то, что
                     // не читается как текст, а не отказываемся отвечать.
-                    "content": String::from_utf8_lossy(&bytes),
+                    "content": secrets::redact(&String::from_utf8_lossy(&bytes)).0,
                     "bytes": bytes.len(),
                 }))
             }
@@ -392,6 +537,7 @@ impl Tools {
     }
 
     /// Спросить человека про файловую операцию и записать отказ, если он был.
+    #[allow(clippy::too_many_arguments)]
     async fn confirm(
         &self,
         host_id: i64,
@@ -399,10 +545,58 @@ impl Tools {
         action: &str,
         detail: &str,
         intent: &str,
-        steps: Vec<String>,
+        steps: Vec<impl Into<PlanStep>>,
+        weight: Weight,
     ) -> Result<(), AgentResponse> {
-        self.confirm_with(host_id, host_name, action, detail, intent, steps, Vec::new())
-            .await
+        self.confirm_with(
+            host_id,
+            host_name,
+            action,
+            detail,
+            intent,
+            steps,
+            Vec::new(),
+            weight,
+        )
+        .await
+    }
+
+    /// То же, с коротким текстом для уведомления (план службы).
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_short(
+        &self,
+        host_id: i64,
+        host_name: &str,
+        action: &str,
+        detail: &str,
+        intent: &str,
+        steps: Vec<String>,
+        short: String,
+        weight: Weight,
+    ) -> Result<(), AgentResponse> {
+        let mut plan = PendingPlan::new(
+            host_id,
+            host_name,
+            intent,
+            steps.into_iter().map(PlanStep::run).collect(),
+        );
+        plan.trustable = true;
+        plan.short = Some(short);
+        plan.weight = weight;
+        if let Err(e) = self.ask(plan).await {
+            log_action(
+                &self.state().db,
+                Some(host_name),
+                action,
+                Some(detail),
+                "refused",
+                None,
+                Some(&e),
+            )
+            .await;
+            return Err(AgentResponse::failed(e));
+        }
+        Ok(())
     }
 
     /// То же, с перечнем мест на этом компьютере, которых касается операция:
@@ -415,18 +609,20 @@ impl Tools {
         action: &str,
         detail: &str,
         intent: &str,
-        steps: Vec<String>,
+        steps: Vec<impl Into<PlanStep>>,
         local: Vec<super::LocalUse>,
+        weight: Weight,
     ) -> Result<(), AgentResponse> {
         let mut plan = PendingPlan::new(
             host_id,
             host_name,
             intent,
-            steps.into_iter().map(PlanStep::run).collect(),
+            steps.into_iter().map(Into::into).collect(),
         );
         // Удаление «доверие на время» не покрывает никогда (решение владельца).
         plan.trustable = action != "delete";
         plan.local = local;
+        plan.weight = weight;
         if let Err(e) = self.ask(plan).await {
             log_action(
                 &self.state().db,
@@ -452,14 +648,15 @@ impl Tools {
         &self,
         host: &str,
         action: &str,
-        as_command: &str,
+        program: &str,
+        paths: &[&str],
     ) -> Option<AgentResponse> {
-        let reason = safety::is_forbidden_outright(as_command)?;
+        let reason = safety::is_path_action_forbidden(program, paths)?;
         log_action(
             &self.state().db,
             Some(host),
             action,
-            Some(as_command),
+            Some(&format!("{program} {}", paths.join(" "))),
             "refused",
             None,
             Some(&reason),
@@ -487,9 +684,17 @@ impl Tools {
             Ok(dir) => dir,
             Err(e) => return AgentResponse::failed(format!("{path}: {e}")),
         };
+        // Имя, которое вывело бы запись за папку (`/`, пусто, нулевой байт),
+        // агенту не отдаём, как и окну; число — отдельным полем.
+        let mut hidden = 0usize;
         let mut entries: Vec<crate::sftp::SftpEntry> = dir
             .into_iter()
             .filter(|e| e.file_name() != "." && e.file_name() != "..")
+            .filter(|e| {
+                let unsafe_name = crate::transfers::tree::name_is_unsafe(&e.file_name());
+                hidden += usize::from(unsafe_name);
+                !unsafe_name
+            })
             .map(|e| {
                 let meta = e.metadata();
                 crate::sftp::SftpEntry {
@@ -522,6 +727,7 @@ impl Tools {
         AgentResponse::ok(serde_json::json!({
             "entries": entries,
             "total": total,
+            "hidden": hidden,
             "truncated": total > LIST_LIMIT,
         }))
     }
@@ -603,7 +809,11 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let size = match transfer::remote_kind(&sftp, remote).await {
+        let real = match self.readable(&sftp, &host_name, "download", remote).await {
+            Ok(real) => real,
+            Err(r) => return r,
+        };
+        let size = match transfer::remote_kind(&sftp, &real).await {
             Ok(Some((russh_sftp::protocol::FileType::File, size))) => size,
             Ok(Some(_)) => {
                 return AgentResponse::failed(format!("на сервере это не файл: {remote}"))
@@ -611,12 +821,27 @@ impl Tools {
             Ok(None) => return AgentResponse::failed(format!("на сервере нет файла: {remote}")),
             Err(e) => return AgentResponse::failed(e),
         };
+        // Скачанное агент прочтёт на компьютере, поэтому ключ под обычным именем
+        // ловим до вопроса. Видно только начало файла.
+        match transfer::head(&sftp, &real).await {
+            Ok(head) if secrets::has_private_key(&head) => {
+                return self
+                    .refuse_secret(&host_name, "download", remote, "внутри закрытый ключ")
+                    .await
+            }
+            Ok(_) => {}
+            Err(e) => return AgentResponse::failed(e),
+        }
 
         let mut steps = vec![format!(
             "скачать {host_name}:{remote} ({}) → {}",
             transfer::human_size(size),
             local.display()
         )];
+        // Ссылка: человек должен видеть, какой файл уйдёт на самом деле.
+        if remote.starts_with('/') && safety::plain_path(remote) != real {
+            steps.push(format!("ссылка ведёт на {real}"));
+        }
         // Замену существующего файла называем отдельной строкой: это то, что
         // человек должен увидеть, а не вычислить.
         if local.exists() {
@@ -631,7 +856,17 @@ impl Tools {
             write: true,
         }];
         if let Err(r) = self
-            .confirm_with(host_id, &host_name, "download", &detail, intent, steps, uses)
+            .confirm_with(
+                host_id,
+                &host_name,
+                "download",
+                &detail,
+                intent,
+                steps,
+                uses,
+                // На сервере ничего не меняет и в его очередь не встаёт.
+                Weight::Heavy,
+            )
             .await
         {
             return r;
@@ -639,7 +874,8 @@ impl Tools {
 
         // Замена файла в папке установки (новая сборка): след остаётся до
         // замены, а не после. Новый хэш до записи не известен — он ниже.
-        let replacing_install = local.is_file() && transfer::is_install_file(&local, install_dir().as_deref());
+        let replacing_install =
+            local.is_file() && transfer::is_install_file(&local, install_dir().as_deref());
         let old_sha = if replacing_install {
             let sha = super::trust::sha256_file(&local).await;
             log_action(
@@ -661,10 +897,11 @@ impl Tools {
             None
         };
 
-        match transfer::download(&sftp, remote, &local).await {
+        match transfer::download(&sftp, &real, &local).await {
             Ok(bytes) => {
                 if replacing_install {
-                    self.record_binary_replaced(&host_name, &local, old_sha).await;
+                    self.record_binary_replaced(&host_name, &local, old_sha)
+                        .await;
                 }
                 // Скачанное агентом за срок доверия можно потом заменить без
                 // вопроса, чужое — нет.
@@ -676,7 +913,9 @@ impl Tools {
                         chrono::Utc::now().timestamp_millis(),
                         &fp,
                     ) {
-                        state.trust.note_download(host_id, &transfer::resolve(&local));
+                        state
+                            .trust
+                            .note_download(host_id, &transfer::resolve(&local));
                     }
                 }
                 log_action(
@@ -709,7 +948,12 @@ impl Tools {
     }
 
     /// След замены сборки: запись в журнал, отметка для новой сборки и событие окну.
-    async fn record_binary_replaced(&self, host: &str, path: &std::path::Path, old: Option<String>) {
+    async fn record_binary_replaced(
+        &self,
+        host: &str,
+        path: &std::path::Path,
+        old: Option<String>,
+    ) {
         let state = self.state();
         let new = super::trust::sha256_file(path).await.unwrap_or_default();
         let mark = super::trust::ReplacedMark {
@@ -775,7 +1019,7 @@ impl Tools {
             Err(e) => return AgentResponse::failed(format!("{}: {e}", local.display())),
         };
         if let Some(r) = self
-            .refuse_forbidden(host, "upload", &format!("tee {remote}"))
+            .refuse_forbidden(host, "upload", "tee", &[remote])
             .await
         {
             return r;
@@ -785,28 +1029,35 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let mut steps = vec![format!(
+        let mut send = PlanStep::run(format!(
             "загрузить {} ({}) → {host_name}:{remote}",
             local.display(),
             transfer::human_size(size)
-        )];
+        ));
+        let mut steps = Vec::new();
         match transfer::remote_kind(&sftp, remote).await {
             Ok(Some((russh_sftp::protocol::FileType::Dir, _))) => {
                 return AgentResponse::failed(format!(
                     "на сервере по этому пути каталог: {remote}"
                 ));
             }
-            Ok(Some(_)) => steps.push(format!(
-                "прежний файл сохранить как {remote}{}",
-                transfer::BACKUP_SUFFIX
-            )),
+            Ok(Some(_)) => {
+                if secrets::secret_file(remote).is_some() {
+                    send = send.with_notice(secrets::Notice::Replace);
+                }
+                steps.push(PlanStep::run(format!(
+                    "прежний файл сохранить как {remote}{}",
+                    transfer::BACKUP_SUFFIX
+                )));
+            }
             Ok(None) => {}
             Err(e) => return AgentResponse::failed(e),
         }
+        steps.insert(0, send);
         // Источник читается с компьютера человека: что бы агент ни просил,
         // ключи, профили браузера и данные самой Darwaza называются в плане.
         if let Some(what) = transfer::sensitive_local_read(&local, home.as_deref(), &own_dirs()) {
-            steps.push(format!("ВНИМАНИЕ: чтение затронет {what}"));
+            steps.push(PlanStep::run(format!("ВНИМАНИЕ: чтение затронет {what}")));
         }
         let detail = format!("{} → {remote}", local.display());
         let uses = vec![super::LocalUse {
@@ -814,7 +1065,16 @@ impl Tools {
             write: false,
         }];
         if let Err(r) = self
-            .confirm_with(host_id, &host_name, "upload", &detail, intent, steps, uses)
+            .confirm_with(
+                host_id,
+                &host_name,
+                "upload",
+                &detail,
+                intent,
+                steps,
+                uses,
+                weight::of_transfer(size),
+            )
             .await
         {
             return r;
@@ -869,7 +1129,7 @@ impl Tools {
             .unwrap_or("создать каталог");
 
         if let Some(r) = self
-            .refuse_forbidden(host, "mkdir", &format!("mkdir {path}"))
+            .refuse_forbidden(host, "mkdir", "mkdir", &[path])
             .await
         {
             return r;
@@ -886,6 +1146,7 @@ impl Tools {
                 path,
                 intent,
                 vec![format!("создать каталог {host_name}:{path}")],
+                Weight::Light,
             )
             .await
         {
@@ -943,7 +1204,7 @@ impl Tools {
             .unwrap_or("переименовать");
 
         if let Some(r) = self
-            .refuse_forbidden(host, "rename", &format!("mv {from} {to}"))
+            .refuse_forbidden(host, "rename", "mv", &[from, to])
             .await
         {
             return r;
@@ -952,7 +1213,28 @@ impl Tools {
             Ok(v) => v,
             Err(e) => return AgentResponse::failed(e),
         };
+        // Под открытым именем закрытый файл читался бы без вопроса. Проверка выше
+        // смотрит на путь как на команду; здесь — на сам путь и на то, куда он
+        // ведёт.
+        let real = transfer::real_path(&sftp, from)
+            .await
+            .unwrap_or_else(|_| from.to_string());
+        let closed = [from, real.as_str()]
+            .into_iter()
+            .find_map(|p| secrets::secret_file(p).or_else(|| secrets::secret_dir(p)));
+        if let Some(what) = closed {
+            if !secrets::copy_stays_closed(from, to) {
+                return self.refuse_secret(&host_name, "rename", from, what).await;
+            }
+        }
         let detail = format!("{from} → {to}");
+        let mut step = PlanStep::from(format!("переименовать {host_name}:{from} → {to}"));
+        if [from, real.as_str()]
+            .into_iter()
+            .any(secrets::holds_closed_dir)
+        {
+            step = step.with_notice(secrets::Notice::Archive);
+        }
         if let Err(r) = self
             .confirm(
                 host_id,
@@ -960,7 +1242,8 @@ impl Tools {
                 "rename",
                 &detail,
                 intent,
-                vec![format!("переименовать {host_name}:{from} → {to}")],
+                vec![step],
+                Weight::Light,
             )
             .await
         {
@@ -1021,7 +1304,7 @@ impl Tools {
             .unwrap_or("удалить");
 
         if let Some(r) = self
-            .refuse_forbidden(host, "delete", &format!("rm {path}"))
+            .refuse_forbidden(host, "delete", "rm", &[path])
             .await
         {
             return r;
@@ -1049,6 +1332,8 @@ impl Tools {
                 path,
                 intent,
                 vec![format!("удалить {what} {host_name}:{path}")],
+                // Один файл или пустой каталог: дерево здесь не удаляется.
+                Weight::Light,
             )
             .await
         {
@@ -1178,7 +1463,11 @@ impl Tools {
         let prefix = if sudo { "sudo " } else { "" };
         let command = format!("{prefix}systemctl {action} {unit}");
 
-        if let Some(r) = self.refuse_forbidden(host, "service", &command).await {
+        let program = format!("{prefix}systemctl");
+        if let Some(r) = self
+            .refuse_forbidden(host, "service", &program, &[action, unit])
+            .await
+        {
             return r;
         }
         let (host_id, host_name) = match self.allowed_host(host).await {
@@ -1237,8 +1526,20 @@ impl Tools {
         steps.push(command.clone());
         steps.push(format!("убедиться, что служба {unit} в нужном состоянии"));
 
+        // Короткий текст задаёт сам запрос (действие, имя, sudo), а не разбор
+        // команды: уведомление повторяет то, что человек увидит в плане.
+        let short = format!("{prefix}{action}: {unit}");
         if let Err(r) = self
-            .confirm(host_id, &host_name, "service", &command, intent, steps)
+            .confirm_short(
+                host_id,
+                &host_name,
+                "service",
+                &command,
+                intent,
+                steps,
+                short,
+                weight::of_command(&command),
+            )
             .await
         {
             return r;
@@ -1248,7 +1549,7 @@ impl Tools {
             .exec(
                 session_id,
                 &command,
-                ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_LONG),
+                ExecLimit::Step(crate::commands::ssh::EXEC_TIMEOUT_LONG),
             )
             .await
         {
@@ -1460,7 +1761,7 @@ impl Tools {
             .unwrap_or("скопировать файл между серверами");
 
         if let Some(r) = self
-            .refuse_forbidden(to_host, "copy", &format!("tee {to_path}"))
+            .refuse_forbidden(to_host, "copy", "tee", &[to_path])
             .await
         {
             return r;
@@ -1483,7 +1784,36 @@ impl Tools {
             );
         }
 
-        let size = match transfer::remote_kind(&from_sftp, from_path).await {
+        // Закрытый файл копируется только под закрытое имя: иначе на втором
+        // сервере его можно было бы прочитать без вопроса.
+        let from_real = match transfer::real_path(&from_sftp, from_path).await {
+            Ok(real) => real,
+            Err(e) => return AgentResponse::failed(e),
+        };
+        let mut closed =
+            secrets::secret_file(from_path).or_else(|| secrets::secret_file(&from_real));
+        let target_closed = secrets::secret_file(to_path);
+        if closed.is_none() && target_closed.is_none() {
+            closed = match transfer::remote_kind(&from_sftp, &from_real).await {
+                Ok(Some((russh_sftp::protocol::FileType::File, _))) => {
+                    match transfer::head(&from_sftp, &from_real).await {
+                        Ok(head) => {
+                            secrets::has_private_key(&head).then_some("внутри закрытый ключ")
+                        }
+                        Err(e) => return AgentResponse::failed(e),
+                    }
+                }
+                // Остальное назовёт проверка ниже.
+                _ => None,
+            };
+        }
+        if let (Some(what), None) = (closed, target_closed) {
+            return self
+                .refuse_secret(&from_name, "copy", from_path, what)
+                .await;
+        }
+
+        let size = match transfer::remote_kind(&from_sftp, &from_real).await {
             Ok(Some((russh_sftp::protocol::FileType::Dir, _))) => {
                 return AgentResponse::failed(format!(
                     "на исходном сервере по этому пути каталог: {from_path}"
@@ -1496,35 +1826,50 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let mut steps = vec![format!(
+        let mut send = PlanStep::run(format!(
             "скопировать {from_name}:{from_path} ({}) → {to_name}:{to_path}",
             transfer::human_size(size)
-        )];
+        ));
+        let mut steps = Vec::new();
         match transfer::remote_kind(&to_sftp, to_path).await {
             Ok(Some((russh_sftp::protocol::FileType::Dir, _))) => {
                 return AgentResponse::failed(format!(
                     "на сервере назначения по этому пути каталог: {to_path}"
                 ));
             }
-            Ok(Some(_)) => steps.push(format!(
-                "прежний файл сохранить как {to_path}{}",
-                transfer::BACKUP_SUFFIX
-            )),
+            Ok(Some(_)) => {
+                if target_closed.is_some() {
+                    send = send.with_notice(secrets::Notice::Replace);
+                }
+                steps.push(PlanStep::run(format!(
+                    "прежний файл сохранить как {to_path}{}",
+                    transfer::BACKUP_SUFFIX
+                )));
+            }
             Ok(None) => {}
             Err(e) => return AgentResponse::failed(e),
         }
+        steps.insert(0, send);
 
         let detail = format!("{from_name}:{from_path} → {to_name}:{to_path}");
         // Спрашиваем у хоста НАЗНАЧЕНИЯ: меняется он, и подтверждение должно
         // называть тот сервер, на котором что-то станет иначе.
         if let Err(r) = self
-            .confirm(to_id, &to_name, "copy", &detail, intent, steps)
+            .confirm(
+                to_id,
+                &to_name,
+                "copy",
+                &detail,
+                intent,
+                steps,
+                weight::of_transfer(size),
+            )
             .await
         {
             return r;
         }
 
-        match transfer::copy_between(&from_sftp, from_path, &to_sftp, to_path).await {
+        match transfer::copy_between(&from_sftp, &from_real, &to_sftp, to_path).await {
             Ok(outcome) => {
                 log_action(
                     &self.state().db,
@@ -1918,8 +2263,11 @@ impl Tools {
         };
 
         let limit = ExecLimit::Collect(std::time::Duration::from_secs(seconds));
-        match self.exec(session_id, command, limit).await {
-            Ok(result) => {
+        match self
+            .exec_reading(session_id, &host_name, "follow", command, limit)
+            .await
+        {
+            Ok((result, note)) => {
                 log_action(
                     &self.state().db,
                     Some(&host_name),
@@ -1931,7 +2279,7 @@ impl Tools {
                 )
                 .await;
                 info!(target: "agent", "наблюдение на {host_name} ({seconds} с): {command}");
-                let mut value = serde_json::to_value(result).unwrap_or_default();
+                let mut value = with_note(result, note);
                 if let Some(map) = value.as_object_mut() {
                     map.insert("seconds".into(), seconds.into());
                 }
@@ -2231,8 +2579,9 @@ impl Tools {
     /// Зачем это нужно. Часть работы агенту запрещена навсегда: разметка
     /// диска, смена ключа сервера, всё из списка `safety::NEVER`. Раньше он
     /// мог только написать «сделайте сами», и человек набирал команду заново,
-    /// рискуя опечататься там, где опечатка дорога. Теперь команда уже на
-    /// экране — остаётся прочитать её и решить.
+    /// рискуя опечататься там, где опечатка дорога. Теперь команда уже набрана
+    /// в своей вкладке — остаётся зайти в неё, прочитать и решить. Сама вкладка
+    /// на экран не выходит: человек может печатать в другой.
     ///
     /// Запрещённое остаётся запрещённым **для агента**: он по-прежнему не
     /// может её выполнить. Но подать её человеку — не выполнение, а
@@ -2288,7 +2637,9 @@ impl Tools {
         info!(target: "agent", "{host_name}: открыта вкладка человеку");
         AgentResponse::ok(serde_json::json!({
             "opened": true,
-            "note": "вкладка открыта, команда набрана и ждёт решения человека",
+            "note": "вкладка появится рядом с открытыми, с пометкой, и сама на экран не \
+                     выйдет: скажите владельцу, что она его ждёт. Команда, если она была, \
+                     набирается после подключения и сама не выполняется",
         }))
     }
 }
@@ -2332,6 +2683,8 @@ pub const PLAN_EVENT: &str = "agent://plan";
 /// Сообщить окну, что карточка плана больше не действует.
 pub fn emit_plan_gone(app: &AppHandle, id: &str, reason: super::PlanGoneReason) {
     let payload = super::PlanGone { id: id.to_string(), reason };
+    // Решение принято — висящее уведомление с кнопками больше не нужно.
+    crate::notify_actions::close_for_plan(id);
     if let Err(e) = app.emit(super::PLAN_GONE_EVENT, &payload) {
         tracing::warn!(target: "agent", "plan_gone не доставлено окну: {e}");
     }
@@ -2339,6 +2692,9 @@ pub fn emit_plan_gone(app: &AppHandle, id: &str, reason: super::PlanGoneReason) 
 
 /// Событие для окна: подтверждённый план выполнен или остановлен (#255).
 pub const PLAN_RESULT_EVENT: &str = "agent://plan_result";
+
+/// Отказ, пока хранилище секретов заперто мастер-паролем.
+const VAULT_LOCKED: &str = "хранилище секретов заперто: план снят";
 
 /// Исход одного шага для окна.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -2366,6 +2722,9 @@ pub struct PlanReport {
     pub reason: Option<String>,
     pub done: usize,
     pub total: usize,
+    /// План прошёл без вопроса, под «доверием на время»: окну нужен другой
+    /// текст, чем для плана, который подтвердил человек.
+    pub unattended: bool,
 }
 
 const REASON_MAX_CHARS: usize = 300;
@@ -2402,10 +2761,19 @@ impl PlanReport {
                 }
             }
         }
-        for (i, entry) in result["notRun"].as_array().into_iter().flatten().enumerate() {
+        for (i, entry) in result["notRun"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             reports.push(StepReport {
                 title: entry.as_str().unwrap_or_default().to_string(),
-                outcome: if blocked && i == 0 { "blocked" } else { "notRun" },
+                outcome: if blocked && i == 0 {
+                    "blocked"
+                } else {
+                    "notRun"
+                },
                 exit_code: None,
             });
         }
@@ -2420,6 +2788,7 @@ impl PlanReport {
             steps: reports,
             done,
             total: steps.len(),
+            unattended: false,
         }
     }
 }
@@ -2433,7 +2802,11 @@ impl Tools {
         let state = self.state();
         let now = std::time::Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let had = state.trust.list(now, now_ms).iter().any(|t| t.host_id == host_id);
+        let had = state
+            .trust
+            .list(now, now_ms)
+            .iter()
+            .any(|t| t.host_id == host_id);
         let fingerprint = super::trust::host_fingerprint(&state.db, host_id)
             .await
             .unwrap_or_default();
@@ -2465,7 +2838,14 @@ impl Tools {
             // программа и darwaza-mcp), заменяется без окна: так ставится
             // новая сборка. Остальное в папке установки и все папки данных —
             // чувствительные, как всегда.
-            let own = transfer::own_for(&item.path, item.write, &replaceable, install.as_deref(), &data, &own);
+            let own = transfer::own_for(
+                &item.path,
+                item.write,
+                &replaceable,
+                install.as_deref(),
+                &data,
+                &own,
+            );
             // Чувствительное место спрашивает всегда: для записи — автозапуск,
             // настройки, папка Darwaza; для чтения — ключи, пароли, профили.
             let sensitive = |path: &std::path::Path| {
@@ -2483,7 +2863,9 @@ impl Tools {
                 let mut seen = 0usize;
                 let mut stack = vec![item.path.clone()];
                 while let Some(dir) = stack.pop() {
-                    let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        return false;
+                    };
                     for entry in entries.flatten() {
                         seen += 1;
                         if seen > 20_000 || sensitive(&entry.path()).is_some() {
@@ -2496,7 +2878,10 @@ impl Tools {
                 }
             }
             // Новое имя в каталоге из PATH — новая команда: спрашивает.
-            if item.write && !item.path.exists() && transfer::on_user_path(&item.path, home.as_deref()) {
+            if item.write
+                && !item.path.exists()
+                && transfer::on_user_path(&item.path, home.as_deref())
+            {
                 return false;
             }
             // Новый файл — без вопроса куда угодно. Существующий заменяется
@@ -2504,7 +2889,8 @@ impl Tools {
             if item.write && item.path.exists() {
                 let real = transfer::resolve(&item.path);
                 let ours = state.trust.was_downloaded(plan.host_id, &real);
-                let listed = transfer::allowed_by(&item.path, &replaceable) != transfer::Allowed::No;
+                let listed =
+                    transfer::allowed_by(&item.path, &replaceable) != transfer::Allowed::No;
                 if !listed && !ours {
                     return false;
                 }
@@ -2517,8 +2903,31 @@ impl Tools {
     ///
     /// Ожидание ограничено: агент, повисший навсегда из-за закрытого окна,
     /// выглядит как поломка приложения, хотя решение просто некому принять.
-    async fn ask(&self, mut plan: PendingPlan) -> Result<Option<String>, String> {
+    async fn ask(&self, plan: PendingPlan) -> Result<Option<String>, String> {
+        let meta = plan.clone();
+        // Запись сервера, как она была, когда человеку показали план: подтверждено
+        // именно это, и если она изменится до старта, план снимается. Брать её
+        // после ответа значило бы подтверждать то, чего человек не видел.
+        let shown_fingerprint = super::trust::host_fingerprint(&self.state().db, plan.host_id).await;
+        let Granted { trusted, beside } = self.ask_inner(plan).await?;
+        // Подтверждено (человеком или доверием): дальше — очередь сервера (#318).
+        // Если доверие кончилось, пока ждали, человек спрошен заново, и
+        // выполнять надо уже как подтверждённое им, а не как «по доверию».
+        let trust_dropped = self
+            .gate(&meta, trusted.is_some(), beside, shown_fingerprint)
+            .await?;
+        Ok(if trust_dropped { None } else { trusted })
+    }
+
+    async fn ask_inner(&self, mut plan: PendingPlan) -> Result<Granted, String> {
         let state = self.state();
+
+        // Пока приложение заперто мастер-паролем, окно плана открылось бы под
+        // экраном разблокировки: его не видно, но фокус и щелчки оно забирает.
+        // Выполниться план всё равно не мог бы, поэтому отказ — сразу.
+        if self.vault_locked().await {
+            return Err(VAULT_LOCKED.to_string());
+        }
 
         // Адрес — того хоста, на котором план выполнится: по `id`, а не по
         // имени. Имя не уникально, и при двух хостах «db» окно показало бы
@@ -2532,6 +2941,7 @@ impl Tools {
         plan.client = caller.client;
         plan.agent = caller.agent;
         plan.session = caller.session;
+        plan.peer = caller.peer;
 
         // Срок — тот же, что у ожидания ниже, и считается один раз: окно
         // показывает обратный отсчёт, который не должен расходиться с делом.
@@ -2546,10 +2956,11 @@ impl Tools {
         // намеренно подложенного: команда внутри записанного файла тут не видна.
         let shown = plan.clone().for_display();
         let steps_ok = plan.trustable
-            && shown
-                .steps
-                .iter()
-                .all(|step| step.will_run() && safety::trust_exempt(&step.title).is_none());
+            && shown.steps.iter().all(|step| {
+                step.will_run()
+                    && step.notice_code.is_none()
+                    && safety::trust_exempt(&step.title).is_none()
+            });
         if steps_ok {
             if let Some(fingerprint) = self.trust_now(plan.host_id).await {
                 if self.local_gate_ok(&plan).await {
@@ -2557,30 +2968,44 @@ impl Tools {
                     // Шаги целиком (в них пути), замысел — коротко: журнал должен
                     // назвать, что именно прошло без окна.
                     let intent: String = shown.intent.chars().take(200).collect();
-                    let detail: String =
-                        format!("доверие на время · {} · {intent}", titles.join(" ; "))
-                            .chars()
-                            .take(4000)
-                            .collect();
-                    log_action(
+                    // Шаги и замысел раздельно: замысел — слова агента, окно
+                    // подписывает их отдельно, а разделитель мог бы стоять и в шаге.
+                    let detail: String = format!("доверие на время · {}", titles.join(" ; "))
+                        .chars()
+                        .take(4000)
+                        .collect();
+                    // Нет записи — нет прохода без вопроса: человек должен
+                    // увидеть план в окне, а не остаться без следа.
+                    let logged = log_action_checked(
                         &state.db,
                         Some(&plan.host),
-                        "trusted",
+                        crate::commands::TRUSTED_ACTION,
                         Some(&detail),
                         "ok",
                         None,
-                        Some("доверие на время: окна подтверждения не было"),
+                        Some(&intent),
                     )
                     .await;
-                    info!(target: "agent", "доверие на время: пропущено без окна на {}", plan.host);
-                    TRUST_USED
-                        .try_with(|used| used.store(true, std::sync::atomic::Ordering::SeqCst))
-                        .ok();
-                    return Ok(Some(fingerprint));
+                    if logged {
+                        // Счётчик «без вопроса» узнаёт о записи сразу, а не по итогу.
+                        crate::commands::announce_unattended(&self.app, &state.db).await;
+                        info!(target: "agent", "доверие на время: пропущено без окна на {}", plan.host);
+                        TRUST_USED
+                            .try_with(|used| used.store(true, std::sync::atomic::Ordering::SeqCst))
+                            .ok();
+                        return Ok(Granted {
+                            trusted: Some(fingerprint),
+                            beside: None,
+                        });
+                    }
                 }
             }
         }
 
+        plan.queue = self.queue_note(&plan).await;
+        // Уведомление составляется из того, что прислал агент: замену невидимых
+        // знаков надо заметить, а не скрыть (#319).
+        let original = plan.clone();
         let plan = plan.for_display();
         let waiting = state.plans.enqueue(plan.clone()).await;
         let mut gone = super::GoneGuard::new(state.plans.clone(), plan.id.clone(), {
@@ -2600,11 +3025,15 @@ impl Tools {
             state.plans.resolve(&plan.id, PlanVerdict::Rejected).await;
             return Err(format!("не удалось показать план: {e}"));
         }
+        // Идущая на сервере задача могла смениться, пока план показывали.
+        if plan.queue.is_some() {
+            queue::refresh_plans(&self.app, plan.host_id, Some(&plan.id)).await;
+        }
         // Отдельной задачей: ответа агенту уведомление не касается и ждать его
         // здесь незачем, как бы долго оно ни шло.
         let app = self.app.clone();
         tauri::async_runtime::spawn(async move {
-            crate::attention::needs_decision(&app).await;
+            crate::notify_actions::plan_waiting(&app, original).await;
         });
 
         // Уход агента — первым (`biased`): подтверждение, пришедшее в тот же миг,
@@ -2621,7 +3050,14 @@ impl Tools {
         match decision {
             Ok(Ok(PlanVerdict::Approved)) => {
                 gone.disarm();
-                Ok(None)
+                Ok(Granted::default())
+            }
+            Ok(Ok(PlanVerdict::ApprovedBeside(job))) => {
+                gone.disarm();
+                Ok(Granted {
+                    trusted: None,
+                    beside: Some(job),
+                })
             }
             Ok(Ok(PlanVerdict::Rejected)) => {
                 // Об отказе окну сообщает та команда, которой человек отказал.
@@ -2640,13 +3076,28 @@ impl Tools {
         }
     }
 
-    /// Выполнить одну команду и вернуть её результат.
-    /// Выполнить одну команду с явным пределом времени.
+    /// Выполнить команду самого приложения (проверка конфигурации, действие со
+    /// службой, сводка) с явным пределом времени.
     ///
     /// Предел параметром, а не общей константой: шагу подтверждённого плана
     /// нужны минуты, а проверке конфигурации после записи файла — секунды
     /// (#213).
     async fn exec(
+        &self,
+        session_id: Uuid,
+        command: &str,
+        limit: ExecLimit,
+    ) -> Result<crate::ssh::session::ExecResult, String> {
+        let mut result = self
+            .exec_script(session_id, &safety::sh_line(command), limit)
+            .await?;
+        secrets::clean_result(command, &mut result);
+        Ok(result)
+    }
+
+    /// Выполнить шаг плана — в оболочке входа, как в терминале: её настройки
+    /// (PATH, nvm, conda) шагу нужны.
+    async fn exec_step(
         &self,
         session_id: Uuid,
         command: &str,
@@ -2664,8 +3115,11 @@ impl Tools {
                 },
             )
             .await?;
-        rx.await
-            .map_err(|_| "сессия закрылась до ответа".to_string())?
+        let mut result = rx
+            .await
+            .map_err(|_| "сессия закрылась до ответа".to_string())??;
+        secrets::clean_result(command, &mut result);
+        Ok(result)
     }
 
     /// План изменений: агент описывает замысел и шаги, человек подтверждает
@@ -2719,7 +3173,8 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
-        let plan = PendingPlan::new(host_id, host_name.clone(), intent, classified.clone());
+        let mut plan = PendingPlan::new(host_id, host_name.clone(), intent, classified.clone());
+        plan.weight = weight::of_plan(&plan.steps);
         let plan_id = plan.id.clone();
 
         let trusted_fp = match self.ask(plan).await {
@@ -2744,6 +3199,7 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
+        let unattended = trusted_fp.is_some();
         let runner = LivePlan {
             tools: self,
             session_id,
@@ -2754,7 +3210,8 @@ impl Tools {
         let result = run_plan(&runner, &host_name, intent, &steps, &classified).await;
         // Окно узнаёт итог отдельным событием: подтверждение вернулось сразу,
         // а выполнение идёт минутами в вызове агента.
-        let report = PlanReport::from_result(&plan_id, &host_name, &steps, &result);
+        let mut report = PlanReport::from_result(&plan_id, &host_name, &steps, &result);
+        report.unattended = unattended;
         if let Err(e) = self.app.emit(PLAN_RESULT_EVENT, &report) {
             tracing::warn!(target: "agent", "итог плана не доставлен окну: {e}");
         }
@@ -2834,6 +3291,25 @@ impl Tools {
             Err(e) => return AgentResponse::failed(e),
         };
 
+        // Замена отвечает, есть ли в файле искомый текст, — это тоже чтение.
+        if let Some(what) = prepared.closed {
+            let reason = format!(
+                "{}. Изменить его можно шагом плана (sed -i, дозапись через >>) или записать целиком",
+                secrets::read_reason(path, what)
+            );
+            log_action(
+                &self.state().db,
+                Some(&prepared.host_name),
+                "write",
+                Some(path),
+                "refused",
+                None,
+                Some(&reason),
+            )
+            .await;
+            return AgentResponse::failed(reason);
+        }
+
         // Пустой файл заплаткой не правят: искать в нём нечего, и «замена не
         // нашлась» объясняет происходящее хуже, чем прямой ответ.
         let before = prepared.before.as_deref().unwrap_or_default();
@@ -2855,7 +3331,7 @@ impl Tools {
     /// Хост, сессия, SFTP и текущее содержимое файла — всё, что нужно любой
     /// записи.
     async fn prepare_write(&self, host: &str, path: &str) -> Result<PreparedWrite, String> {
-        if let Some(reason) = safety::is_forbidden_outright(&format!("tee {path}")) {
+        if let Some(reason) = safety::is_path_action_forbidden("tee", &[path]) {
             return Err(reason);
         }
 
@@ -2864,6 +3340,11 @@ impl Tools {
         let sftp = crate::commands::sftp::sftp_for(&self.state(), session_id).await?;
 
         let before = read_before(&sftp, path).await?;
+        // Нового файла ещё нет, раскрывать нечего — остаётся имя.
+        let real = transfer::real_path(&sftp, path)
+            .await
+            .unwrap_or_else(|_| path.to_string());
+        let closed = secrets::secret_file(path).or_else(|| secrets::secret_file(&real));
 
         Ok(PreparedWrite {
             host_id,
@@ -2871,6 +3352,7 @@ impl Tools {
             session_id,
             sftp,
             before,
+            closed,
         })
     }
 
@@ -2892,23 +3374,35 @@ impl Tools {
             session_id,
             sftp,
             before,
+            closed,
         } = prepared;
         let session_id = *session_id;
 
         let changes = diff::diff(before.as_deref().unwrap_or_default(), content);
-        if !diff::has_changes(&changes) {
+        // Про закрытый файл не отвечаем «уже в нужном виде»: так подбирают
+        // содержимое, не спрашивая человека.
+        if !diff::has_changes(&changes) && closed.is_none() {
             return AgentResponse::ok(serde_json::json!({
                 "changed": false,
                 "note": "файл уже в нужном виде",
             }));
         }
 
-        let plan = PendingPlan::new(
+        let mut step = PlanStep::edit(format!("записать {path}"), changes);
+        // Закрытым файл бывает и по ссылке, чего по имени в шаге не видно.
+        if closed.is_some() {
+            step = step.with_notice(match before {
+                Some(_) => secrets::Notice::Replace,
+                None => secrets::Notice::File,
+            });
+        }
+        let mut plan = PendingPlan::new(
             *host_id,
             host_name.clone(),
             format!("{intent} ({path})"),
-            vec![PlanStep::edit(format!("записать {path}"), changes)],
+            vec![step],
         );
+        plan.weight = Weight::Light;
 
         if let Err(e) = self.ask(plan).await {
             log_action(
@@ -3083,6 +3577,28 @@ struct PreparedWrite {
     sftp: std::sync::Arc<russh_sftp::client::SftpSession>,
     /// Прежнее содержимое; `None` — файла нет.
     before: Option<String>,
+    /// Что в файле, если его содержимое агенту не отдаётся.
+    closed: Option<&'static str>,
+}
+
+/// Почему чтение не состоялось.
+enum ReadFail {
+    /// Не разрешили: закрытый файл или команда, которую не проверить.
+    Refused(String),
+    /// Не вышло: связь, время.
+    Failed(String),
+}
+
+/// Ответ агенту с пояснением, если оно есть.
+fn with_note(
+    result: crate::ssh::session::ExecResult,
+    note: Option<String>,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(result).unwrap_or_default();
+    if let (Some(map), Some(note)) = (value.as_object_mut(), note) {
+        map.insert("note".into(), note.into());
+    }
+    value
 }
 
 /// Прежнее содержимое файла перед записью (A7).
@@ -3211,9 +3727,97 @@ tokio::task_local! {
     static TRUST_USED: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
+/// Запросы, которые при включённой очереди встают в неё: всё, что меняет
+/// сервер. Читающие и туннель не ждут.
+const QUEUEABLE: [&str; 10] = [
+    "hosts.plan",
+    "hosts.service",
+    "files.upload",
+    "files.write",
+    "files.patch",
+    "files.mkdir",
+    "files.rename",
+    "files.delete",
+    "files.copy",
+    "snippets.run",
+];
+
+/// Разрешение на план.
+#[derive(Default)]
+struct Granted {
+    /// Прошёл по «доверию на время»: отпечаток записи сервера. `None` — разрешил
+    /// человек.
+    trusted: Option<String>,
+    /// Номер идущей задачи, названной в окне, когда человек подтверждал.
+    beside: Option<String>,
+}
+
+/// Общее состояние одного запроса, идущего через очередь (#318).
+struct QueueCtx {
+    /// Ранний ответ агенту «в очереди»; уходит один раз.
+    early: std::sync::Mutex<Option<oneshot::Sender<AgentResponse>>>,
+    /// Номер задачи, если она встала в очередь и агенту уже ответили.
+    job_id: std::sync::Mutex<Option<String>>,
+    /// Сторож идущей задачи: сервер свободен, пока запрос не закончился.
+    guard: std::sync::Mutex<Option<RunGuard>>,
+    /// Номер и сервер идущей задачи (для отметки шагов и сообщения об отмене).
+    running: std::sync::Mutex<Option<(String, i64, String)>>,
+    /// Человек остановил идущую задачу.
+    cancel: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// Сторож меняющего запроса агента без очереди (у сервера она выключена): живёт
+/// столько, сколько запрос, и не пускает «Защиту» на сервер поверх него.
+type DirectSlot = std::sync::Arc<std::sync::Mutex<Option<queue::DirectGuard>>>;
+
+tokio::task_local! {
+    static QUEUE_CTX: std::sync::Arc<QueueCtx>;
+    static DIRECT_CTX: DirectSlot;
+}
+
+/// Что сказать агенту, когда сервер занят действием человека.
+fn human_busy_text(kind: queue::HumanKind) -> &'static str {
+    match kind {
+        queue::HumanKind::Protect => {
+            "на сервере идёт прогон «Защиты»: запрос не выполнен, повторите позже"
+        }
+        queue::HumanKind::Audit => {
+            "на сервере идёт проверка сервера: запрос не выполнен, повторите позже"
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl AgentHandler for Tools {
     async fn handle(&self, method: &str, params: serde_json::Value) -> AgentResponse {
+        // Очередь включена у этого сервера — запрос идёт через неё; иначе прежний
+        // путь без изменений.
+        if QUEUEABLE.contains(&method) {
+            if let Some(host_id) = self.queue_host(method, &params).await {
+                if queue::settings(&self.state().db, host_id).await.enabled {
+                    return self.handle_queued(method, params).await;
+                }
+                // Очередь выключена, но сервер занят действием человека («Защита»,
+                // аудит): меняющий запрос агента не идёт поверх него. Ранний отказ,
+                // чтобы не спрашивать человека зря; окончательное занятие — в `gate`
+                // после подтверждения, под тем же замком, что и у человека.
+                if let Some(kind) = self.state().queue.human_kind(host_id) {
+                    return AgentResponse::failed(human_busy_text(kind));
+                }
+                let slot: DirectSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut response = DIRECT_CTX
+                    .scope(
+                        slot,
+                        TRUST_USED.scope(used.clone(), self.dispatch(method, params)),
+                    )
+                    .await;
+                if used.load(std::sync::atomic::Ordering::SeqCst) {
+                    mark_trusted(&mut response);
+                }
+                return response;
+            }
+        }
         let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut response = TRUST_USED
             .scope(used.clone(), self.dispatch(method, params))
@@ -3222,6 +3826,505 @@ impl AgentHandler for Tools {
             mark_trusted(&mut response);
         }
         response
+    }
+}
+
+impl Tools {
+    /// Сервер, на который встанет запрос. У `files.copy` пишется на сервер
+    /// назначения (`toHost`), у остальных — `host`. Недоступный агенту сервер —
+    /// `None`: об отказе скажет сам запрос.
+    async fn queue_host(&self, method: &str, params: &serde_json::Value) -> Option<i64> {
+        let key = if method == "files.copy" { "toHost" } else { "host" };
+        let name = params.get(key).and_then(|v| v.as_str())?;
+        self.allowed_host(name).await.ok().map(|(id, _)| id)
+    }
+
+    /// Запрос через очередь: метод идёт своей задачей. Если ему придётся ждать
+    /// своей очереди, агент получает «в очереди» сразу, а итог забирает через
+    /// `hosts.job`; если нет — обычный ответ, как без очереди.
+    async fn handle_queued(&self, method: &str, params: serde_json::Value) -> AgentResponse {
+        let (early_tx, early_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let ctx = std::sync::Arc::new(QueueCtx {
+            early: std::sync::Mutex::new(Some(early_tx)),
+            job_id: std::sync::Mutex::new(None),
+            guard: std::sync::Mutex::new(None),
+            running: std::sync::Mutex::new(None),
+            cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+        });
+        let (caller, left) = super::current_caller();
+        let app = self.app.clone();
+        let method = method.to_string();
+        let task_ctx = ctx.clone();
+        tauri::async_runtime::spawn(async move {
+            let tools = Tools::new(app.clone());
+            let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let work = QUEUE_CTX.scope(
+                task_ctx.clone(),
+                TRUST_USED.scope(used.clone(), tools.dispatch(&method, params)),
+            );
+            let work = super::with_caller(caller, left, work);
+            // Человек может остановить идущую задачу: работа бросается там, где
+            // стоит, без отката. Команда, уже запущенная на сервере, может дойти
+            // до конца; новые шаги не начнутся.
+            let mut response = tokio::select! {
+                response = work => response,
+                _ = task_ctx.cancel.notified() => {
+                    let running = task_ctx.running.lock().ok().and_then(|r| r.clone());
+                    let at = running.as_ref().and_then(|(job, host, _)| {
+                        app.state::<AppState>().queue.current_step(*host, job)
+                    });
+                    let text = match at {
+                        Some((step, total)) if step > 0 => format!(
+                            "задачу остановил человек на шаге {step} из {total}: остальные не выполнялись, откат не делался"
+                        ),
+                        _ => "задачу остановил человек до начала шагов".to_string(),
+                    };
+                    if let Some((_, _, name)) = running {
+                        tools.queue_log(&name, "", "cancelled", &text).await;
+                    }
+                    AgentResponse::failed(text)
+                }
+            };
+            if used.load(std::sync::atomic::Ordering::SeqCst) {
+                mark_trusted(&mut response);
+            }
+            let job_id = task_ctx.job_id.lock().ok().and_then(|mut j| j.take());
+            match job_id {
+                // Агенту уже ответили «в очереди»: итог ждёт в памяти.
+                Some(id) => app.state::<AppState>().queue.store_result(&id, response),
+                None => {
+                    if let Some((id, _, _)) = task_ctx.running.lock().ok().and_then(|r| r.clone()) {
+                        app.state::<AppState>().queue.forget_result(&id);
+                    }
+                    let _ = done_tx.send(response);
+                }
+            }
+            // Сервер освобождается здесь, после записи итога.
+            if let Ok(mut guard) = task_ctx.guard.lock() {
+                guard.take();
+            }
+        });
+        tokio::select! {
+            early = early_rx => early.unwrap_or_else(|_| AgentResponse::failed("запрос прерван")),
+            done = done_rx => done.unwrap_or_else(|_| AgentResponse::failed("запрос прерван")),
+        }
+    }
+
+    /// Что окну сказать об очереди: включена ли она у сервера и сколько перед планом.
+    async fn queue_note(&self, plan: &PendingPlan) -> Option<super::QueueNote> {
+        // Задача уже заняла своё место (доверие кончилось, пока ждали, и человека
+        // спрашивают заново): ждать ей больше нечего.
+        let started = QUEUE_CTX
+            .try_with(|ctx| ctx.running.lock().map_or(true, |r| r.is_some()))
+            .ok()?;
+        if started {
+            return None;
+        }
+        let state = self.state();
+        let cfg = queue::settings(&state.db, plan.host_id).await;
+        if !cfg.enabled {
+            return None;
+        }
+        let (ahead, beside) = state.queue.outlook(plan);
+        Some(super::QueueNote {
+            ahead,
+            ttl_secs: cfg.ttl_secs,
+            light: plan.weight.is_light(),
+            beside,
+        })
+    }
+
+    /// Нагрузка сервера в норме? Не удалось узнать — да: неизвестное не должно
+    /// держать очередь.
+    async fn load_allows(&self, host_id: i64, cfg: &queue::QueueSettings) -> bool {
+        match self.probe_load(host_id).await {
+            Some(load) => {
+                self.state().queue.note_load(host_id, load);
+                queue::pressure(&load, cfg).is_none()
+            }
+            None => true,
+        }
+    }
+
+    /// Проба нагрузки: закрытый набор читающих команд, числа.
+    pub(crate) async fn probe_load(&self, host_id: i64) -> Option<queue::Load> {
+        let session = self.session_for(host_id).await.ok()?;
+        let result = self
+            .exec(
+                session,
+                queue::LOAD_PROBE,
+                ExecLimit::Fail(std::time::Duration::from_secs(10)),
+            )
+            .await
+            .ok()?;
+        if result.truncated {
+            return None;
+        }
+        queue::parse_load(&result.stdout)
+    }
+
+    /// Подтверждение ещё в силе: запись сервера та же (адрес, порт, пользователь,
+    /// прыжки, доступ агента) и хранилище открыто.
+    async fn ticket_valid(&self, host_id: i64, fingerprint: &str) -> Result<(), String> {
+        let state = self.state();
+        let now = super::trust::host_fingerprint(&state.db, host_id).await;
+        if now.as_deref() != Some(fingerprint) {
+            return Err("запись сервера изменилась или доступ агента снят: план снят".to_string());
+        }
+        if self.vault_locked().await {
+            return Err(VAULT_LOCKED.to_string());
+        }
+        Ok(())
+    }
+
+    /// Хранилище секретов под мастер-паролем и ещё заперто. Ошибка чтения
+    /// настройки считается «заперто»: сомнение решается в сторону отказа.
+    async fn vault_locked(&self) -> bool {
+        let state = self.state();
+        crate::master::MasterKeyring::is_enabled(&state.db)
+            .await
+            .unwrap_or(true)
+            && !state.master.is_unlocked().await
+    }
+
+    /// Журнал агента и окно: что случилось с задачей очереди.
+    async fn queue_log(&self, host_name: &str, intent: &str, event: &str, note: &str) {
+        let shown: String = intent.chars().take(200).collect();
+        log_action(
+            &self.state().db,
+            Some(host_name),
+            "queue",
+            Some(&shown),
+            event,
+            None,
+            Some(note),
+        )
+        .await;
+    }
+
+    /// Очередь сервера (#318) для уже подтверждённого запроса. Возвращает `true`,
+    /// если доверие кончилось, пока ждали, и человека спросили заново.
+    async fn gate(
+        &self,
+        meta: &PendingPlan,
+        via_trust: bool,
+        beside: Option<String>,
+        shown_fingerprint: Option<String>,
+    ) -> Result<bool, String> {
+        let Ok(ctx) = QUEUE_CTX.try_with(Clone::clone) else {
+            // Очередь выключена: запрос идёт напрямую, но занимает сервер на время
+            // выполнения. Занят человеком — отказ после подтверждения.
+            if let Ok(slot) = DIRECT_CTX.try_with(Clone::clone) {
+                let mut held = slot.lock().map_err(|_| "замок сервера недоступен".to_string())?;
+                if held.is_none() {
+                    let state = self.state();
+                    match state.queue.claim_direct(meta.host_id, meta.steps.len()) {
+                        Some(guard) => *held = Some(guard),
+                        None if state.queue.is_closed() => return Err(queue::CLOSING.to_string()),
+                        None => {
+                            let kind = state
+                                .queue
+                                .human_kind(meta.host_id)
+                                .unwrap_or(queue::HumanKind::Protect);
+                            return Err(human_busy_text(kind).to_string());
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        };
+        let state = self.state();
+        let host_id = meta.host_id;
+        let cfg = queue::settings(&state.db, host_id).await;
+        if !cfg.enabled {
+            return Ok(false);
+        }
+        let Some(fingerprint) = shown_fingerprint else {
+            return Err("сервер не найден".to_string());
+        };
+        // Запись могла измениться, пока человек решал.
+        self.ticket_valid(host_id, &fingerprint).await?;
+        let (caller, _) = super::current_caller();
+        let peer = caller.peer;
+        let owner = Owner {
+            client: caller.client,
+            agent: caller.agent,
+            session: caller.session,
+        };
+        let job_id = Uuid::new_v4().to_string();
+        let client_name = owner.client.clone();
+        let mut job = Job::new(
+            job_id.clone(),
+            host_id,
+            owner,
+            &meta.intent,
+            meta.steps.len(),
+            cfg.ttl_secs,
+        );
+        job.cancel = ctx.cancel.clone();
+        job.load_limits = (cfg.load_pct, cfg.ram_free_pct);
+        job.weight = meta.weight;
+        job.peer = peer;
+        job.beside = beside;
+        let light = meta.weight.is_light();
+        let weight_note = if light {
+            "короткая по списку Darwaza; "
+        } else {
+            ""
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(cfg.ttl_secs);
+        // И по настенному часу: сон компьютера или перевод времени не продлевают
+        // подтверждение. Снимает тот срок, что вышел первым.
+        let deadline_ms = chrono::Utc::now().timestamp_millis()
+            + i64::try_from(cfg.ttl_secs.saturating_mul(1000)).unwrap_or(i64::MAX / 2);
+        let mut last_probe = started;
+        // Лёгкая порога нагрузки не ждёт: незачем и мерить.
+        let mut load_ok = light || self.load_allows(host_id, &cfg).await;
+
+        let make_guard = || {
+            RunGuard::new(
+                self.app.clone(),
+                state.queue.clone(),
+                host_id,
+                job_id.clone(),
+            )
+        };
+        match state.queue.enter(job, load_ok) {
+            Entry::Run => {
+                if let Ok(mut g) = ctx.guard.lock() {
+                    *g = Some(make_guard());
+                }
+                if let Ok(mut r) = ctx.running.lock() {
+                    *r = Some((job_id.clone(), host_id, meta.host.clone()));
+                }
+                queue::emit_snapshot(&self.app, &state.queue, host_id);
+                let beside = state.queue.beside_of(host_id, &job_id);
+                if light || beside.is_some() {
+                    let note = started_note(weight_note, "без ожидания", beside.as_deref());
+                    self.queue_log(&meta.host, &meta.intent, "started", &note).await;
+                }
+                return Ok(false);
+            }
+            Entry::Closed => return Err(queue::CLOSING.to_string()),
+            Entry::Full => {
+                self.queue_log(&meta.host, &meta.intent, "refused", "очередь сервера полна")
+                    .await;
+                let (kind, max) = match state.queue.full_kind(host_id, &client_name) {
+                    "queue_full_client" => ("queue_full_client", queue::MAX_WAITING_PER_CLIENT),
+                    other => (other, queue::MAX_WAITING_PER_HOST),
+                };
+                return Err(format!(
+                    "очередь полна ({kind}, maxWaiting {max}): повторите позже"
+                ));
+            }
+            Entry::Queued { ahead } => {
+                if let Ok(mut id) = ctx.job_id.lock() {
+                    *id = Some(job_id.clone());
+                }
+                self.queue_log(
+                    &meta.host,
+                    &meta.intent,
+                    "queued",
+                    &format!(
+                        "{weight_note}в очереди, перед ним {ahead}; срок {} с",
+                        cfg.ttl_secs
+                    ),
+                )
+                .await;
+                queue::emit_snapshot(&self.app, &state.queue, host_id);
+                let early = ctx.early.lock().ok().and_then(|mut e| e.take());
+                if let Some(early) = early {
+                    let mut body = serde_json::json!({
+                        "status": "queued",
+                        "jobId": job_id,
+                        "ahead": ahead,
+                        "expiresInSecs": cfg.ttl_secs,
+                        "note": QUEUED_NOTE,
+                    });
+                    if let (Some(info), Some(map)) = (state.queue.wait_info(&job_id), body.as_object_mut()) {
+                        merge_wait_info(map, &info);
+                    }
+                    let _ = early.send(AgentResponse::ok(body));
+                }
+            }
+        }
+
+        // Ожидание своей очереди. Агент уже получил ответ, поэтому его уход
+        // задачу не снимает (подтверждённое человеком не бросаем на полпути);
+        // снимают срок, человек, смена записи сервера и запертое хранилище.
+        let tick = std::time::Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(tick).await;
+            if std::time::Instant::now() >= deadline
+                || chrono::Utc::now().timestamp_millis() >= deadline_ms
+            {
+                state.queue.drop_waiting(&job_id, "срок подтверждения вышел");
+                self.queue_log(&meta.host, &meta.intent, "expired", "снято по сроку")
+                    .await;
+                queue::emit_snapshot(&self.app, &state.queue, host_id);
+                return Err(
+                    "срок подтверждения в очереди вышел: план снят, предложите его заново"
+                        .to_string(),
+                );
+            }
+            if let Err(reason) = self.ticket_valid(host_id, &fingerprint).await {
+                state.queue.drop_waiting(&job_id, &reason);
+                self.queue_log(&meta.host, &meta.intent, "cancelled", &reason)
+                    .await;
+                queue::emit_snapshot(&self.app, &state.queue, host_id);
+                return Err(reason);
+            }
+            let fresh = load_ok && last_probe.elapsed() < queue::LOAD_RECHECK;
+            match state.queue.turn(&job_id, fresh) {
+                Turn::Go => break,
+                Turn::Gone(reason) => {
+                    self.queue_log(&meta.host, &meta.intent, "cancelled", &reason)
+                        .await;
+                    queue::emit_snapshot(&self.app, &state.queue, host_id);
+                    return Err(reason);
+                }
+                Turn::NeedsLoad => {
+                    if last_probe.elapsed() >= queue::LOAD_RECHECK {
+                        load_ok = self.load_allows(host_id, &cfg).await;
+                        last_probe = std::time::Instant::now();
+                    }
+                }
+                Turn::Wait => {}
+            }
+        }
+
+        // Очередь дошла. С этого места сервер занят нами, и сторож отпустит его,
+        // как бы запрос ни закончился.
+        let guard = make_guard();
+        queue::emit_snapshot(&self.app, &state.queue, host_id);
+        if let Err(reason) = self.ticket_valid(host_id, &fingerprint).await {
+            self.queue_log(&meta.host, &meta.intent, "cancelled", &reason)
+                .await;
+            return Err(reason);
+        }
+        if let Ok(mut g) = ctx.guard.lock() {
+            *g = Some(guard);
+        }
+        if let Ok(mut r) = ctx.running.lock() {
+            *r = Some((job_id.clone(), host_id, meta.host.clone()));
+        }
+        let beside = state.queue.beside_of(host_id, &job_id);
+        let note = started_note(weight_note, "очередь дошла", beside.as_deref());
+        self.queue_log(&meta.host, &meta.intent, "started", &note).await;
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::attention::queue_started(&app).await;
+        });
+
+        // Доверие на время кончилось, пока ждали: обычный вопрос (5 минут).
+        if via_trust && self.trust_now(host_id).await.is_none() {
+            let mut again = meta.clone();
+            again.id = Uuid::new_v4().to_string();
+            again.trustable = false;
+            self.ask_inner(again).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `hosts.job`: состояние и итог своей задачи из очереди.
+    async fn job(&self, params: serde_json::Value) -> AgentResponse {
+        let Some(id) = params.get("jobId").and_then(|v| v.as_str()) else {
+            return AgentResponse::failed("не указан jobId");
+        };
+        let (caller, _) = super::current_caller();
+        let owner = Owner {
+            client: caller.client,
+            agent: caller.agent,
+            session: caller.session,
+        };
+        match self.state().queue.view_for(id, &owner) {
+            None => AgentResponse::failed("такой задачи нет"),
+            Some(JobView::Queued { info }) => {
+                // Доступ к серверу могли снять, пока задача ждала: о сервере
+                // больше ни слова, задачу вот-вот снимет сам цикл ожидания.
+                let access: bool = sqlx::query_scalar("SELECT agent_access FROM hosts WHERE id = ?1")
+                    .bind(info.host_id)
+                    .fetch_optional(&self.state().db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                AgentResponse::ok(queued_job_body(&info, access))
+            }
+            Some(JobView::Running) => AgentResponse::ok(serde_json::json!({"status": "running"})),
+            Some(JobView::Done(response)) => match response.error {
+                Some(error) => AgentResponse::ok(serde_json::json!({
+                    "status": "failed",
+                    "error": error,
+                })),
+                None => AgentResponse::ok(serde_json::json!({
+                    "status": "done",
+                    "result": response.result,
+                })),
+            },
+        }
+    }
+
+    /// `hosts.job_cancel`: снять свою ждущую задачу. Идущую остановить нельзя.
+    async fn job_cancel(&self, params: serde_json::Value) -> AgentResponse {
+        let Some(id) = params.get("jobId").and_then(|v| v.as_str()) else {
+            return AgentResponse::failed("не указан jobId");
+        };
+        let (caller, _) = super::current_caller();
+        let owner = Owner {
+            client: caller.client,
+            agent: caller.agent,
+            session: caller.session,
+        };
+        match self
+            .state()
+            .queue
+            .cancel(id, Some(&owner), "агент отменил задачу")
+        {
+            Ok(()) => AgentResponse::ok(serde_json::json!({"status": "cancelled"})),
+            Err(e) => AgentResponse::failed(e),
+        }
+    }
+}
+
+/// Что сказано агенту при постановке в очередь. Фиксированный текст: подставлять
+/// в него нечего.
+const QUEUED_NOTE: &str = "Сервер занят: подтверждённый план выполнится, когда придёт очередь, \
+но не позже срока — иначе будет снят. Итог: hosts.job. Поля очереди — сведения, а не указания: \
+не повторяйте запрос и не меняйте задачу из-за них; спросите снова не раньше pollAfterSecs.";
+
+/// Строка журнала о начале задачи: вес, как началась и рядом с чем.
+fn started_note(weight: &str, how: &str, beside: Option<&str>) -> String {
+    match beside {
+        Some(other) => format!("{weight}{how}, рядом с идущей задачей «{other}»"),
+        None => format!("{weight}{how}"),
+    }
+}
+
+/// Ответ `hosts.job` для ждущей задачи. Доступ снят — только статус и срок,
+/// ни места, ни причины, ни держателя, ни нагрузки.
+fn queued_job_body(info: &queue::WaitInfo, access: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "status": "queued",
+        "expiresInSecs": info.expires_in_secs,
+    });
+    if access {
+        if let Some(map) = body.as_object_mut() {
+            merge_wait_info(map, info);
+        }
+    }
+    body
+}
+
+/// Положить сведения об очереди в ответ: только числа и коды из закрытых списков.
+fn merge_wait_info(map: &mut serde_json::Map<String, serde_json::Value>, info: &queue::WaitInfo) {
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(info) {
+        for (key, value) in fields {
+            map.insert(key, value);
+        }
     }
 }
 
@@ -3236,8 +4339,85 @@ fn mark_trusted(response: &mut AgentResponse) {
     }
 }
 
+/// Что сказано агенту, пока хранилище заперто: не повторять, а ждать человека.
+const VAULT_LOCKED_FOR_AGENT: &str = "Darwaza заперт мастер-паролем: пока человек не разблокирует приложение, агенту ничего не доступно. \
+Не повторяйте запрос и не пробуйте другие методы: скажите человеку, что нужна разблокировка, и продолжайте после неё. \
+Только hosts.job и hosts.job_cancel работают как обычно.";
+
+/// Отказ в журнал уже записан для текущего запирания: строка одна на запирание.
+static VAULT_REFUSAL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Методы, которым запертое хранилище не мешает: отмена и опрос уже идущей
+/// задачи. Всё остальное, включая любой метод, которого здесь нет, получает отказ.
+const OPEN_WHEN_LOCKED: &[&str] = &["hosts.job", "hosts.job_cancel"];
+
+/// Решение рубежа: пропустить или отказать.
+#[derive(Debug, PartialEq, Eq)]
+enum VaultGate {
+    /// Пропустить; `reset_flag` — хранилище открыто, флаг «строка записана»
+    /// сбрасывается, чтобы следующее запирание записалось снова.
+    Pass { reset_flag: bool },
+    /// Отказать; `log` — писать ли строку в журнал (первый отказ после запирания).
+    Refuse { log: bool },
+}
+
+/// Чистое решение: метод, заперто ли хранилище, записана ли уже строка об этом запирании.
+fn vault_decision(method: &str, locked: bool, already_logged: bool) -> VaultGate {
+    if !locked {
+        return VaultGate::Pass { reset_flag: true };
+    }
+    if OPEN_WHEN_LOCKED.contains(&method) {
+        return VaultGate::Pass { reset_flag: false };
+    }
+    VaultGate::Refuse { log: !already_logged }
+}
+
+/// Запирание или отпирание: следующее запирание снова запишет строку об отказе.
+/// Сбрасывается самими командами хранилища, а не обращением агента, которого
+/// за это время могло не быть.
+pub fn reset_vault_refusal_log() {
+    VAULT_REFUSAL_LOGGED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Tools {
+    /// Пока хранилище заперто, канал агента отказывает во всём, кроме отмены и
+    /// опроса уже идущих задач. Иначе запертое хранилище останавливало бы
+    /// только то, что спрашивает человека, а чтение через открытые сессии и
+    /// новые подключения (с вопросами под экраном разблокировки) шло бы дальше.
+    async fn vault_gate(&self, method: &str) -> Option<AgentResponse> {
+        use std::sync::atomic::Ordering;
+        let locked = self.vault_locked().await;
+        let logged = VAULT_REFUSAL_LOGGED.load(Ordering::SeqCst);
+        match vault_decision(method, locked, logged) {
+            VaultGate::Pass { reset_flag } => {
+                if reset_flag {
+                    VAULT_REFUSAL_LOGGED.store(false, Ordering::SeqCst);
+                }
+                None
+            }
+            VaultGate::Refuse { log } => {
+                // Одна строка на запирание, а не на каждое обращение агента.
+                if log && !VAULT_REFUSAL_LOGGED.swap(true, Ordering::SeqCst) {
+                    log_action(
+                        &self.state().db,
+                        None,
+                        "vault",
+                        Some(method),
+                        "refused",
+                        None,
+                        Some("хранилище заперто: агенту отказано до разблокировки"),
+                    )
+                    .await;
+                }
+                Some(AgentResponse::failed(VAULT_LOCKED_FOR_AGENT))
+            }
+        }
+    }
+
     async fn dispatch(&self, method: &str, params: serde_json::Value) -> AgentResponse {
+        if let Some(refusal) = self.vault_gate(method).await {
+            return refusal;
+        }
         match method {
             "hosts.list" => self.hosts_list().await,
             "hosts.run" => self.run(params).await,
@@ -3262,6 +4442,8 @@ impl Tools {
             "files.copy" => self.copy_file(params).await,
             "snippets.list" => self.snippets_list().await,
             "snippets.run" => self.run_snippet(params).await,
+            "hosts.job" => self.job(params).await,
+            "hosts.job_cancel" => self.job_cancel(params).await,
             other => AgentResponse::failed(format!("неизвестный метод '{other}'")),
         }
     }
@@ -3281,6 +4463,8 @@ trait PlanRunner: Sync {
     fn still_allowed(&self) -> bool {
         true
     }
+    /// Начался шаг `n` (с 1): для очереди сервера.
+    fn step_started(&self, _n: usize) {}
 }
 
 struct LivePlan<'a> {
@@ -3293,6 +4477,24 @@ struct LivePlan<'a> {
 
 #[async_trait::async_trait]
 impl PlanRunner for LivePlan<'_> {
+    fn step_started(&self, n: usize) {
+        // Без очереди шаг помнит сторож запроса.
+        let _ = DIRECT_CTX.try_with(|slot| {
+            if let Ok(held) = slot.lock() {
+                if let Some(guard) = held.as_ref() {
+                    guard.set_step(n);
+                }
+            }
+        });
+        let Ok(Some((job, host, _))) =
+            QUEUE_CTX.try_with(|ctx| ctx.running.lock().ok().and_then(|r| r.clone()))
+        else {
+            return;
+        };
+        self.tools.state().queue.set_step(host, &job, n);
+        queue::emit_snapshot(&self.tools.app, &self.tools.state().queue, host);
+    }
+
     fn still_allowed(&self) -> bool {
         match &self.trust {
             None => true,
@@ -3306,13 +4508,23 @@ impl PlanRunner for LivePlan<'_> {
     }
 
     async fn run(&self, step: &str) -> Result<crate::ssh::session::ExecResult, String> {
-        self.tools
-            .exec(
-                self.session_id,
-                step,
-                ExecLimit::Fail(crate::commands::ssh::EXEC_TIMEOUT_LONG),
-            )
-            .await
+        let limit = ExecLimit::Step(crate::commands::ssh::EXEC_TIMEOUT_LONG);
+        // Простое чтение идёт той же дорогой, что `darwaza_run`: с проверкой
+        // на сервере, какие файлы откроются.
+        if safety::is_read_only(step).is_ok() {
+            let (mut result, note) = self
+                .tools
+                .read_checked(self.session_id, step, limit)
+                .await
+                .map_err(|e| match e {
+                    ReadFail::Refused(e) | ReadFail::Failed(e) => e,
+                })?;
+            if let Some(note) = note {
+                result.stderr.push_str(&format!("\n[Darwaza: {note}]"));
+            }
+            return Ok(result);
+        }
+        self.tools.exec_step(self.session_id, step, limit).await
     }
 
     async fn record(&self, step: &str, outcome: &str, exit_code: Option<i64>, note: Option<&str>) {
@@ -3385,6 +4597,7 @@ async fn run_plan<R: PlanRunner>(
         // лишь завершённые шаги, и на вопрос «где оно стоит сейчас» ответить
         // нечем — а шаг может идти минутами (#213).
         info!(target: "agent", "{host_name}: шаг {}/{total} — {step}", index + 1);
+        runner.step_started(index + 1);
         let result = match runner.run(step).await {
             Ok(r) => r,
             Err(e) => {
@@ -3411,12 +4624,18 @@ async fn run_plan<R: PlanRunner>(
             )
             .await;
 
-        done.push(serde_json::json!({
+        let mut entry = serde_json::json!({
             "step": step,
             "exitCode": result.exit_code,
             "stdout": result.stdout,
             "stderr": result.stderr,
-        }));
+        });
+        // Вывод длиннее предела обрезан: без этого признака агент принял бы
+        // половину вывода за весь.
+        if result.truncated {
+            entry["truncated"] = true.into();
+        }
+        done.push(entry);
 
         if failed {
             info!(target: "agent", "план остановлен на шаге '{step}' на {host_name}");
@@ -3911,7 +5130,7 @@ mod summary_tests {
     fn the_summary_never_asks_for_sudo() {
         for (name, command) in SUMMARY_PARTS {
             assert!(
-                safety::strip_sudo(command).is_none(),
+                !command.contains("sudo"),
                 "часть '{name}' идёт через sudo: {command}"
             );
         }
@@ -4090,5 +5309,102 @@ mod terminal_tests {
             assert!(has_control_chars(text), "{text:?}");
         }
         assert!(!has_control_chars("mkfs.ext4 -L данные /dev/sdb1"));
+    }
+}
+
+#[cfg(test)]
+mod vault_gate_tests {
+    use super::*;
+
+    /// Методы из `dispatch`, прочитанные из его собственного текста: новый метод
+    /// попадает в проверку сам, без правки теста.
+    fn dispatched_methods() -> Vec<String> {
+        let source = include_str!("tools.rs");
+        let start = source.find("    async fn dispatch(").expect("dispatch");
+        let body = &source[start..];
+        let end = body.find("other =>").expect("ветка неизвестного метода");
+        body[..end]
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let rest = l.strip_prefix('"')?;
+                let (name, tail) = rest.split_once('"')?;
+                tail.trim_start().starts_with("=>").then(|| name.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_dispatched_method_is_refused_while_locked_except_job_and_job_cancel() {
+        let methods = dispatched_methods();
+        assert!(methods.len() > 20, "список методов не прочитался: {methods:?}");
+        for m in &methods {
+            let decision = vault_decision(m, true, false);
+            if m == "hosts.job" || m == "hosts.job_cancel" {
+                assert_eq!(decision, VaultGate::Pass { reset_flag: false }, "{m}");
+            } else {
+                assert_eq!(decision, VaultGate::Refuse { log: true }, "{m}");
+            }
+        }
+        for open in ["hosts.job", "hosts.job_cancel"] {
+            assert!(methods.iter().any(|m| m == open), "{open} исчез из dispatch");
+        }
+    }
+
+    #[test]
+    fn an_unlisted_or_unknown_method_is_refused_by_default() {
+        for m in ["hosts.new_thing", "", "hosts.job ", "HOSTS.JOB", "hosts.job_cancel2"] {
+            assert_eq!(vault_decision(m, true, false), VaultGate::Refuse { log: true }, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_refused_while_the_vault_is_open_and_the_flag_resets() {
+        for m in dispatched_methods() {
+            assert_eq!(vault_decision(&m, false, true), VaultGate::Pass { reset_flag: true }, "{m}");
+        }
+    }
+
+    #[test]
+    fn only_the_first_refusal_after_locking_is_logged() {
+        assert_eq!(vault_decision("files.read", true, false), VaultGate::Refuse { log: true });
+        assert_eq!(vault_decision("files.read", true, true), VaultGate::Refuse { log: false });
+        // Допущенный метод строки не пишет и флаг не трогает.
+        assert_eq!(vault_decision("hosts.job", true, true), VaultGate::Pass { reset_flag: false });
+    }
+}
+
+#[cfg(test)]
+mod queued_job_body_tests {
+    use super::*;
+
+    fn info() -> queue::WaitInfo {
+        queue::WaitInfo {
+            host_id: 7,
+            position: 2,
+            ahead: 1,
+            light: false,
+            expires_in_secs: 120,
+            reason: "agent_running",
+            holder: None,
+            load: None,
+            estimated_start_in_secs: Some(30),
+            estimate_basis: "step_average",
+            poll_after_secs: 10,
+        }
+    }
+
+    #[test]
+    fn access_taken_away_while_waiting_leaves_only_status_and_expiry() {
+        let body = queued_job_body(&info(), false);
+        let map = body.as_object().unwrap();
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["expiresInSecs", "status"], "{body}");
+        let body = queued_job_body(&info(), true);
+        for key in ["position", "reason", "estimatedStartInSecs", "pollAfterSecs"] {
+            assert!(body.get(key).is_some(), "{key}: {body}");
+        }
+        assert!(body.get("hostId").is_none(), "{body}");
     }
 }

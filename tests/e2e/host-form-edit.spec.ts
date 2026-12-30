@@ -62,3 +62,17 @@ test("пробелы по краям адреса, имени пользоват
   await expect.poll(() => calls.length).toBe(1);
   expect(calls[0].data).toMatchObject({ name: "new", hostname: "1.1.1.1", username: "root" });
 });
+
+test("запись сеансов у сервера: по умолчанию «как в общей настройке», выбор уходит при сохранении", async ({ page }) => {
+  const calls: any[] = [];
+  await setup(page, calls);
+  await page.goto("/hosts/1/edit");
+  // У сервера, сохранённого до появления поля, значения нет — это «как в общей».
+  const mode = page.getByTestId("host-record-mode");
+  await expect(mode).toHaveValue("inherit");
+  await mode.selectOption("never");
+  await page.getByTestId("host-form-submit").click();
+
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls[0].data.recordMode).toBe("never");
+});

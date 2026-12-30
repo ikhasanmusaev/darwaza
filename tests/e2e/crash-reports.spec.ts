@@ -49,8 +49,8 @@ test.describe("S21 — Crash reports", () => {
     const state = { enabled: false, reports: [] as any[], toggles: [] as boolean[], endpoint: "", sent: [] as string[] };
     await mockTauriInvoke(page, makeHandlers(state));
 
-    await page.goto("/settings");
-    await page.getByRole("button", { name: "Hisobotlar", exact: true }).click();
+    // Переключатель сбора — в настройках; сами отчёты — на экране «Журналы».
+    await page.goto("/settings?section=about");
 
     // Сбор выключен по умолчанию — это принципиально, а не деталь
     const toggle = page.getByTestId("crash-toggle");
@@ -78,8 +78,7 @@ test.describe("S21 — Crash reports", () => {
     };
     await mockTauriInvoke(page, makeHandlers(state));
 
-    await page.goto("/settings");
-    await page.getByRole("button", { name: "Hisobotlar", exact: true }).click();
+    await page.goto("/logs");
     const list = page.getByTestId("crash-list");
     await expect(list).toContainText("crash-1755000000.txt");
 
@@ -106,8 +105,7 @@ test.describe("S21 — Crash reports", () => {
       sent: [] as string[],
     };
     await mockTauriInvoke(page, makeHandlers(state));
-    await page.goto("/settings");
-    await page.getByRole("button", { name: "Hisobotlar", exact: true }).click();
+    await page.goto("/logs");
 
     // Без адреса отправлять некуда — кнопки нет
     await expect(page.getByTestId("crash-send")).toHaveCount(0);
@@ -133,8 +131,7 @@ test.describe("S21 — Crash reports", () => {
       sent: [] as string[],
     };
     await mockTauriInvoke(page, makeHandlers(state));
-    await page.goto("/settings");
-    await page.getByRole("button", { name: "Hisobotlar", exact: true }).click();
+    await page.goto("/logs");
     // Дожидаемся загрузки секции: ввод до её завершения раньше затирался,
     // и тест падал через раз именно поэтому.
     await expect(page.getByTestId("crash-section-ready")).toBeVisible();

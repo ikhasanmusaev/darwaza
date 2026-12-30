@@ -2,8 +2,10 @@ import { onBeforeUnmount, onMounted } from "vue";
 import { useSessionsStore } from "../stores/sessions";
 import { useCommandPaletteStore } from "../stores/command-palette";
 import { useLayoutStore } from "../stores/layout";
-import { nextTick } from "vue";
+import { closeTabs } from "./closeTabs";
+import { exitOpen } from "./exitView";
 import { isAppMod, isMacOS } from "./platform";
+import { focusActiveTerminal } from "./terminalFocus";
 
 /**
  * Глобальные горячие клавиши вкладок (#054).
@@ -47,16 +49,6 @@ export function useGlobalShortcuts() {
     sessions.setActive(order[(idx + step + order.length) % order.length]);
   }
 
-  /** Отдать фокус терминалу активной панели: иначе клавиатура остаётся на прежней. */
-  async function focusActiveTerminal() {
-    await nextTick();
-    const id = sessions.activeSessionId;
-    if (!id) return;
-    document
-      .querySelector<HTMLElement>(`[data-session-id="${id}"] .xterm-helper-textarea`)
-      ?.focus();
-  }
-
   /** Alt+стрелки. `true` — нажатие обработано. */
   function altArrows(e: KeyboardEvent): boolean {
     const step = e.code === "ArrowLeft" || e.code === "ArrowUp" ? -1 : e.code === "ArrowRight" || e.code === "ArrowDown" ? 1 : 0;
@@ -64,11 +56,13 @@ export function useGlobalShortcuts() {
     const vertical = e.code === "ArrowUp" || e.code === "ArrowDown";
     if (vertical && layout.isSplit) move(layout.panes, step);
     else move(tabOrder(), step);
-    void focusActiveTerminal();
+    void focusActiveTerminal({ switched: true });
     return true;
   }
 
   function handler(e: KeyboardEvent) {
+    // Стоит вопрос о выходе: под ним ничего не открываем и не закрываем.
+    if (exitOpen.value) return;
     // Alt+стрелки — до xterm, иначе они уйдут в оболочку ESC-последовательностью.
     const arrowMods = isMacOS()
       ? e.altKey && e.metaKey && !e.ctrlKey && !e.shiftKey
@@ -125,9 +119,8 @@ export function useGlobalShortcuts() {
     if (e.code === "KeyW" && !e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
-      if (sessions.activeSessionId) {
-        void sessions.close(sessions.activeSessionId);
-      }
+      const id = sessions.activeSessionId;
+      if (id) void closeTabs([id], () => sessions.close(id));
       return;
     }
 

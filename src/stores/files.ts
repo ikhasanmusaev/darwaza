@@ -7,12 +7,14 @@ import { listenSessionEvents } from "../lib/eventBus";
 import { errorText } from "../lib/errors";
 import { useSessionsStore } from "./sessions";
 import { useTransfersStore } from "./transfers";
+import { noteEarlyStatus, takeEarlyStatus } from "./early_status";
 import type { RemoveReport, TreeEndpoint, TreeStat } from "../api/transfers";
 import type { FileProps, Preview } from "../api/sftp";
 import { useConflictsStore } from "./conflicts";
 import { planTransfers } from "../lib/transferPlan";
 import { nextSelection } from "../lib/selection";
 import { addedPaths, carrySelection } from "../lib/listDiff";
+import { beginReconnect } from "../lib/sessionAlias";
 
 /**
  * Экран SFTP: две панели, в каждой — компьютер или любой сервер (#sftp-screen).
@@ -43,8 +45,27 @@ interface Pane {
   sessionId: string | null;
   path: string;
   entries: FileEntry[];
+  /**
+   * Сколько записей папки сервер прислал с недопустимым именем (`/`, пустое,
+   * нулевой байт): ядро в `entries` их не кладёт. Пересчитывается при каждой
+   * загрузке списка, у локальной стороны всегда 0, при ошибке открытия — 0.
+   */
+  hidden: number;
   loading: boolean;
   connecting: boolean;
+  /**
+   * Соединение оборвалось, идёт переподключение (#134): список остаётся на
+   * экране, действия с сервером ждут.
+   */
+  reconnecting: boolean;
+  /**
+   * Соединение потеряно, и автоматические попытки кончились (#134): `error` —
+   * про это, показывать «Переподключить». Обычная ошибка списка (нет прав,
+   * нет пути) при живом соединении его не ставит.
+   */
+  connectionLost: boolean;
+  /** Соединение закрыл человек (вкладкой или отключением): само не поднимаем. */
+  closedByPerson: boolean;
   error: string | null;
   /**
    * Ошибка правки (папка, имя, удаление). Отдельно от `error`: та заменяет
@@ -81,8 +102,12 @@ function emptyPane(): Pane {
     sessionId: null,
     path: "",
     entries: [],
+    hidden: 0,
     loading: false,
     connecting: false,
+    reconnecting: false,
+    connectionLost: false,
+    closedByPerson: false,
     error: null,
     opError: null,
     selected: null,
@@ -108,6 +133,9 @@ function joinRemote(dir: string, name: string): string {
   return dir === "/" ? `/${name}` : `${dir.replace(/\/+$/, "")}/${name}`;
 }
 
+/** Сколько ждём готовности своего соединения для файлов (с учётом вопросов человеку). */
+const CONNECT_WAIT_MS = 180_000;
+
 export const useFilesStore = defineStore("files", () => {
   const left = ref<Pane>(emptyPane());
   const right = ref<Pane>(emptyPane());
@@ -125,15 +153,34 @@ export const useFilesStore = defineStore("files", () => {
   async function init() {
     if (unlisten) return;
     unlisten = await listenSessionEvents({
-      onStatus: ({ sessionId, status, error }) => {
+      onStatus: ({ sessionId, status, error, reason }) => {
         const w = waiting.get(sessionId);
-        if (!w) return;
-        if (status === "CONNECTED") {
-          waiting.delete(sessionId);
-          w.ok();
-        } else if (status === "FAILED" || status === "CLOSED") {
-          waiting.delete(sessionId);
-          w.fail(error ?? "");
+        if (w) {
+          if (status === "CONNECTED") {
+            waiting.delete(sessionId);
+            w.ok();
+          } else if (status === "FAILED" || status === "CLOSED") {
+            waiting.delete(sessionId);
+            w.fail(error ?? "");
+          }
+          return;
+        }
+        // Ожидания ещё нет: `sessionFor` ждёт ответа `connect`, а быстрый отказ
+        // мог прийти раньше. Помним — он посмотрит.
+        // События живых вкладок терминала сюда не нужны: их запись ведёт sessions.
+        if (!useSessionsStore().sessions.some((t) => t.sessionId === sessionId)) {
+          noteEarlyStatus(sessionId, status, error);
+        }
+        // Соединение под панелью оборвалось само (не мы его закрыли: своё
+        // закрытое уже убрано из `owned`).
+        if (status === "FAILED") {
+          void reconnectLost(sessionId);
+        } else if (status === "CLOSED") {
+          // Причину называет ядро: человек (вкладка, «отключить») и оболочка,
+          // завершившаяся сама (`exit`, Ctrl+D), — панель показывает «закрыто»
+          // и «Переподключить», сама не подключается. Только обрыв лечится сам.
+          if (reason === "person" || reason === "shell") markClosedByPerson(sessionId);
+          else void reconnectLost(sessionId);
         }
       },
     });
@@ -141,8 +188,11 @@ export const useFilesStore = defineStore("files", () => {
     if (!left.value.source) await setSource("left", { kind: "local" });
   }
 
-  /** Соединение для хоста: живая вкладка или отдельное «для файлов». */
-  async function sessionFor(hostId: number): Promise<string> {
+  /**
+   * Соединение для хоста: живая вкладка или отдельное «для файлов». `byUser` —
+   * сервер выбрал человек, а не переподключение после обрыва.
+   */
+  async function sessionFor(hostId: number, byUser = true): Promise<string> {
     const tab = useSessionsStore().sessions.find(
       (s) => s.hostId === hostId && s.status === "CONNECTED",
     );
@@ -150,17 +200,158 @@ export const useFilesStore = defineStore("files", () => {
     const known = owned.get(hostId);
     if (known) return known;
 
-    const { sessionId } = await sftpApi.connect(hostId);
+    const { sessionId } = await sftpApi.connect(hostId, byUser);
     owned.set(hostId, sessionId);
     try {
       await new Promise<void>((ok, fail) => {
-        waiting.set(sessionId, { ok, fail: (e) => fail(new Error(e)) });
+        // Исход мог прийти раньше ответа `connect`: ни слушатель, ни панель
+        // не знали эту сессию, и без этой проверки ожидание не кончилось бы.
+        const early = takeEarlyStatus(sessionId);
+        if (early?.status === "CONNECTED") return ok();
+        if (early?.status === "FAILED" || early?.status === "CLOSED") {
+          return fail(new Error(early.error ?? ""));
+        }
+        // Предел ожидания: вопрос о ключе сервера и пароль ждут человека,
+        // поэтому срок длинный, но не вечный.
+        const timer = setTimeout(() => {
+          waiting.delete(sessionId);
+          void sftpApi.disconnect(sessionId).catch(() => undefined);
+          fail(new Error("errors.sshTimedOut"));
+        }, CONNECT_WAIT_MS);
+        waiting.set(sessionId, {
+          ok: () => {
+            clearTimeout(timer);
+            ok();
+          },
+          fail: (e) => {
+            clearTimeout(timer);
+            fail(new Error(e));
+          },
+        });
       });
     } catch (e) {
-      owned.delete(hostId);
+      // Мёртвую запись убираем: повторный выбор сервера откроет новое соединение.
+      if (owned.get(hostId) === sessionId) owned.delete(hostId);
       throw e;
     }
     return sessionId;
+  }
+
+  /** Панели, стоявшие на закрытом человеком соединении: кнопка вместо переподключения. */
+  function markClosedByPerson(sessionId: string) {
+    for (const s of ["left", "right"] as Side[]) {
+      const p = pane(s);
+      if (p.source?.kind !== "host" || p.root || p.sessionId !== sessionId) continue;
+      p.connectionLost = true;
+      p.closedByPerson = true;
+      p.error = null;
+    }
+    for (const [hostId, id] of owned) if (id === sessionId) owned.delete(hostId);
+  }
+
+  /**
+   * Повторять сами — только когда не достучались до сервера. Отказ входа,
+   * отклонённый ключ сервера, отменённый вопрос повтором не лечатся: три
+   * неверных входа за несколько секунд — это fail2ban, а ещё это приучает
+   * нажимать «принять».
+   */
+  const RETRYABLE = new Set([
+    "errors.sshUnreachable",
+    "errors.sshRefused",
+    "errors.sshDnsFailed",
+    "errors.sshTimedOut",
+  ]);
+  const retryable = (e: unknown) =>
+    RETRYABLE.has(e instanceof Error ? e.message : String(e));
+
+  /** Сколько раз и с какими паузами пробуем вернуть соединение (#134). */
+  const RECONNECT_DELAYS_MS = [0, 2_000, 5_000];
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  /** Идущие переподключения: старый id → результат. */
+  const reconnects = new Map<string, Promise<string>>();
+
+  /**
+   * Соединение под панелью оборвалось: подключаемся заново тем же путём, что
+   * и в первый раз (`sessionFor`: живая вкладка хоста, иначе свой канал со
+   * всеми способами входа, как у терминала), и возвращаем панели список.
+   * Ожидающие передачи дожидаются исхода (`liveSession`), прерванные
+   * докачиваются (`transfers.resumeAfterReconnect`).
+   */
+  async function reconnectLost(lostId: string): Promise<void> {
+    if (reconnects.has(lostId)) return;
+    const sides = (["left", "right"] as Side[]).filter((s) => {
+      const p = pane(s);
+      return p.source?.kind === "host" && !p.root && p.sessionId === lostId;
+    });
+    if (sides.length === 0) return;
+    const hostId = (pane(sides[0]).source as { hostId: number }).hostId;
+
+    // Прежний свой канал мёртв: убираем, чтобы `sessionFor` открыл новый.
+    if (owned.get(hostId) === lostId) {
+      owned.delete(hostId);
+      void sftpApi.disconnect(lostId).catch(() => undefined);
+    }
+    // Передачи, шедшие в момент обрыва, запоминаем до того, как они упадут.
+    useTransfersStore().noteSessionLost(lostId);
+    for (const s of sides) {
+      const p = pane(s);
+      p.reconnecting = true;
+      p.connectionLost = false;
+      p.closedByPerson = false;
+      p.error = null;
+    }
+
+    const attempt = (async () => {
+      let last: unknown = null;
+      for (const delay of RECONNECT_DELAYS_MS) {
+        if (delay) await sleep(delay);
+        // Все панели, ради которых шли, закрыли или сменили источник — хватит.
+        if (!sides.some((s) => pane(s).sessionId === lostId)) throw new Error("cancelled");
+        try {
+          return await sessionFor(hostId, false);
+        } catch (e) {
+          last = e;
+          if (!retryable(e)) break;
+        }
+      }
+      throw last instanceof Error ? last : new Error(codeOf(last));
+    })();
+    reconnects.set(lostId, attempt);
+    beginReconnect(lostId, attempt);
+
+    try {
+      const fresh = await attempt;
+      for (const s of sides) {
+        const p = pane(s);
+        if (p.sessionId !== lostId) continue;
+        p.sessionId = fresh;
+        p.reconnecting = false;
+        p.connectionLost = false;
+        p.closedByPerson = false;
+        await reload(s);
+      }
+      releaseUnused();
+      void useTransfersStore().resumeAfterReconnect(lostId);
+    } catch (e) {
+      for (const s of sides) {
+        const p = pane(s);
+        if (p.sessionId !== lostId) continue;
+        p.reconnecting = false;
+        p.connectionLost = true;
+        p.error = errorText(e);
+      }
+      releaseUnused();
+    } finally {
+      reconnects.delete(lostId);
+    }
+  }
+
+  /** Подключиться заново вручную, когда автоматические попытки кончились. */
+  async function reconnect(side: Side): Promise<void> {
+    const p = pane(side);
+    // Живое соединение не трогаем: кнопка нужна только после потери.
+    if (p.source?.kind !== "host" || p.reconnecting || !p.connectionLost || !p.sessionId) return;
+    await reconnectLost(p.sessionId);
   }
 
   /** Закрыть своё соединение, если им больше никто не пользуется. */
@@ -207,14 +398,18 @@ export const useFilesStore = defineStore("files", () => {
     await open(side);
   }
 
-  async function list(p: Pane, path?: string): Promise<{ path: string; entries: FileEntry[] }> {
+  async function list(
+    p: Pane,
+    path?: string,
+  ): Promise<{ path: string; entries: FileEntry[]; hidden: number }> {
     if (p.source?.kind === "local") {
       const target = path ?? (await localFsApi.home());
-      return { path: target, entries: await localFsApi.list(target) };
+      return { path: target, entries: await localFsApi.list(target), hidden: 0 };
     }
     const id = p.sessionId!;
     const target = path ?? (await sftpApi.home(id));
-    return { path: target, entries: await sftpApi.list(id, target) };
+    const listing = await sftpApi.listCounted(id, target);
+    return { path: target, entries: listing.entries, hidden: listing.hidden };
   }
 
   async function open(side: Side, path?: string) {
@@ -225,12 +420,14 @@ export const useFilesStore = defineStore("files", () => {
     try {
       const res = await list(p, path);
       p.entries = res.entries;
+      p.hidden = res.hidden;
       p.path = res.path;
       p.selected = null;
       p.picked = [];
       p.added = [];
     } catch (e) {
       p.error = errorText(e);
+      p.hidden = 0;
     } finally {
       p.loading = false;
     }
@@ -250,6 +447,7 @@ export const useFilesStore = defineStore("files", () => {
       if (res.path !== p.path) {
         // Папку подменили (например, ссылку): это уже переход, а не обновление.
         p.entries = res.entries;
+        p.hidden = res.hidden;
         p.path = res.path;
         p.selected = null;
         p.picked = [];
@@ -260,6 +458,7 @@ export const useFilesStore = defineStore("files", () => {
       const added = addedPaths(p.entries, res.entries);
       const kept = carrySelection(res.entries, p.picked, p.selected);
       p.entries = res.entries;
+      p.hidden = res.hidden;
       p.picked = kept.picked;
       p.selected = kept.anchor;
       p.error = null;
@@ -284,6 +483,7 @@ export const useFilesStore = defineStore("files", () => {
     try {
       const res = await list(p, entry.path);
       p.entries = res.entries;
+      p.hidden = res.hidden;
       p.path = res.path;
       p.selected = null;
       p.picked = [];
@@ -295,6 +495,28 @@ export const useFilesStore = defineStore("files", () => {
   }
 
   const refresh = (side: Side) => reload(side);
+
+  /**
+   * Перейти к записи по полному пути (результат поиска): открыть её папку и
+   * выделить запись; панель подсветит её и прокрутит к ней, как к новой.
+   * `false` — папка не открылась или записи там уже нет.
+   */
+  async function reveal(side: Side, path: string): Promise<boolean> {
+    const p = pane(side);
+    if (!p.source) return false;
+    const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    if (cut < 0) return false;
+    const dir = cut === 0 ? path.slice(0, 1) : path.slice(0, cut);
+    await open(side, dir);
+    if (p.error) return false;
+    const entry = p.entries.find((e) => e.path === path);
+    if (!entry) return false;
+    p.picked = [entry];
+    p.selected = entry;
+    p.added = [entry.path];
+    p.addedSeq += 1;
+    return true;
+  }
 
   /**
    * Перейти к файлам от имени root (#262). Остаёмся в той же папке; если sudo
@@ -529,7 +751,9 @@ export const useFilesStore = defineStore("files", () => {
     pane,
     init,
     setSource,
+    reconnect,
     open,
+    reveal,
     enter,
     refresh,
     refreshBoth,

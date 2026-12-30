@@ -122,6 +122,15 @@ async fn records(db: &SqlitePool) -> Result<Vec<(&'static str, i64)>, String> {
     for kind in crate::sync::session::KINDS {
         out.push((kind, crate::sync::session::ONLY));
     }
+    // Токены CI: иначе при включении мастер-пароля токен остался бы в
+    // системном хранилище (та же ошибка была у синхронизации, S1).
+    let tokens: Vec<(i64,)> = sqlx::query_as("SELECT id FROM ci_tokens")
+        .fetch_all(db)
+        .await
+        .map_err(map_err)?;
+    for (id,) in tokens {
+        out.push((keyring_store::kinds::CI_TOKEN, id));
+    }
     Ok(out)
 }
 
@@ -169,5 +178,35 @@ pub async fn sweep_legacy_keyring(db: &SqlitePool) {
         }
         Ok(Err(e)) => tracing::warn!(target: "keyring", "перенос записей не завершён, повторим при запуске: {e}"),
         Err(e) => tracing::warn!(target: "keyring", "перенос записей: задача упала: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Токен CI переезжает вместе с остальными секретами при включении
+    /// мастер-пароля: иначе он остался бы в системном хранилище.
+    #[tokio::test]
+    async fn ci_tokens_are_migrated_with_the_other_secrets() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::db::MIGRATOR.run(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ci_tokens (provider, label, host, created_at) \
+             VALUES ('github', 't', 'api.github.com', 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let id: i64 = sqlx::query_scalar("SELECT id FROM ci_tokens")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let list = records(&db).await.unwrap();
+        assert!(list.contains(&(keyring_store::kinds::CI_TOKEN, id)));
     }
 }

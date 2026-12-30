@@ -76,4 +76,58 @@ test.describe("Сбой подключения", () => {
       page.getByText("Server hisob ma’lumotlarini qabul qilmadi", { exact: false }),
     ).toBeVisible();
   });
+
+  test("отказ пришёл раньше ответа connect — вкладка сразу с причиной, а не в «Подключение…»", async ({ page }) => {
+    await mockTauriInvoke(page, {
+      ...handlers,
+      // Отказ соединения на localhost или мгновенная ошибка DNS обгоняют ответ.
+      ssh_connect: async () => {
+        await emitTauriEvent(page, "session:status", {
+          event: "status",
+          sessionId: "fail-session-2",
+          status: "FAILED",
+          error: "errors.sshAuthFailed",
+        });
+        await emitTauriEvent(page, "session:closed", { event: "closed", sessionId: "fail-session-2" });
+        return { sessionId: "fail-session-2" };
+      },
+    } as never);
+    await page.goto("/hosts");
+
+    await page
+      .getByTestId("host-row")
+      .filter({ hasText: "fail-host" })
+      .getByRole("button", { name: "Ulanish", exact: true })
+      .click();
+
+    await expect(page.getByText("Ulanish xatosi")).toBeVisible();
+    await expect(page.getByText("Server hisob ma’lumotlarini qabul qilmadi", { exact: false })).toBeVisible();
+    await expect(page.getByText("Ulanmoqda", { exact: false })).toHaveCount(0);
+  });
+
+  test("готовность пришла раньше ответа connect — вкладка сразу подключена, без вечного «Подключение…»", async ({ page }) => {
+    await mockTauriInvoke(page, {
+      ...handlers,
+      ssh_connect: async () => {
+        await emitTauriEvent(page, "session:status", { event: "status", sessionId: "early-ok-1", status: "CONNECTED" });
+        return { sessionId: "early-ok-1" };
+      },
+      ssh_send: () => {},
+      ssh_resize: () => {},
+      ssh_latency: () => 12,
+    } as never);
+    await page.goto("/hosts");
+
+    await page
+      .getByTestId("host-row")
+      .filter({ hasText: "fail-host" })
+      .getByRole("button", { name: "Ulanish", exact: true })
+      .click();
+
+    const tab = page.getByTestId("session-tab");
+    await expect(tab).toHaveCount(1);
+    // Ни вертушки на вкладке, ни надписи о подключении поверх терминала.
+    await expect(tab.locator(".animate-spin")).toHaveCount(0);
+    await expect(page.getByText("Ulanmoqda...")).toHaveCount(0);
+  });
 });

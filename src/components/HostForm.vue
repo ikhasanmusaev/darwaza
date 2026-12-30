@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from "vue";
+import AvatarPicker from "./AvatarPicker.vue";
+import { ref, computed, nextTick, onBeforeUnmount, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { Save, Loader2, KeyRound, ChevronDown, ChevronRight } from "lucide-vue-next";
 import { useHostsStore } from "../stores/hosts";
 import { useIdentitiesStore } from "../stores/identities";
-import type { HostInput } from "../api/hosts";
+import { useCiStore } from "../stores/ci";
+import { hostsApi, type HostInput, type SudoLineProblem } from "../api/hosts";
 import { errorText } from "../lib/errors";
+import { visibleText } from "../lib/foreignText";
+import BlockedReason from "./BlockedReason.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 
 const props = defineProps<{
@@ -22,6 +26,8 @@ const { t } = useI18n();
 const router = useRouter();
 const store = useHostsStore();
 const identitiesStore = useIdentitiesStore();
+const ciStore = useCiStore();
+const ciLinks = computed(() => (props.hostId != null ? ciStore.linksOf(props.hostId) : []));
 
 const isEdit = computed(() => props.hostId != null);
 
@@ -38,11 +44,14 @@ const defaultInput: HostInput = {
   identityId: null,
   jumpHostId: null,
   forwardAgent: false,
+  recordMode: "inherit",
   agentAccess: false,
   agentSudoRead: null as string | null,
   agentNotes: null as string | null,
   color: null,
   icon: null,
+  // Пустая строка — «Авто»: так ядро отличает сброс от «поле не пришло».
+  avatar: "",
   description: null,
 };
 
@@ -76,22 +85,82 @@ async function loadHost() {
       identityId: found.identityId,
       jumpHostId: found.jumpHostId,
       forwardAgent: found.forwardAgent,
+      recordMode: found.recordMode ?? "inherit",
       agentAccess: found.agentAccess,
       agentSudoRead: found.agentSudoRead,
       agentNotes: found.agentNotes,
       color: found.color,
       icon: found.icon,
+      avatar: found.avatar ?? "",
       description: found.description,
     };
   } finally {
     loading.value = false;
   }
+  await nextTick();
+  pristine.value = JSON.stringify(input.value);
+}
+
+/**
+ * Какой форма была после загрузки: по ней видно, есть ли несохранённые правки.
+ * Нужно ссылке на страницу CI — она уводит с формы.
+ */
+const pristine = ref("");
+const leaveOpen = ref(false);
+function openCiPage() {
+  if (pristine.value !== "" && JSON.stringify(input.value) !== pristine.value) leaveOpen.value = true;
+  else leaveToCi();
+}
+function leaveToCi() {
+  leaveOpen.value = false;
+  router.push(`/hosts/${props.hostId}/ci`);
 }
 
 onMounted(async () => {
   await Promise.all([loadHost(), identitiesStore.ensureLoaded()]);
 });
 watch(() => props.hostId, loadHost);
+
+// ── Список sudo: какие строки агенту всё равно не выполнить ─────────────────
+// Сохранять их не мешаем: при запуске откажет ядро. Пустой ответ — не «всё в
+// порядке»: проверка видит только написанное, поэтому о нём молчим.
+const SUDO_CHECK_DELAY_MS = 300;
+const sudoProblems = ref<(SudoLineProblem & { line: string })[]>([]);
+const sudoCheckError = ref<string | null>(null);
+let sudoTimer: ReturnType<typeof setTimeout> | undefined;
+/** Номер последней проверки: ответ на прежний текст не показываем. */
+let sudoTicket = 0;
+
+async function checkSudo(lines: string[]) {
+  const ticket = ++sudoTicket;
+  try {
+    const found = await hostsApi.checkSudoList(lines);
+    if (ticket !== sudoTicket) return;
+    sudoProblems.value = found.map((problem) => ({ ...problem, line: lines[problem.index] ?? "" }));
+    sudoCheckError.value = null;
+  } catch (e) {
+    if (ticket !== sudoTicket) return;
+    sudoProblems.value = [];
+    sudoCheckError.value = errorText(e);
+  }
+}
+watch(
+  () => (input.value.agentAccess ? (input.value.agentSudoRead ?? "") : ""),
+  (text) => {
+    clearTimeout(sudoTimer);
+    if (text.trim() !== "") {
+      sudoTimer = setTimeout(() => void checkSudo(text.split("\n")), SUDO_CHECK_DELAY_MS);
+      return;
+    }
+    sudoTicket += 1;
+    sudoProblems.value = [];
+    sudoCheckError.value = null;
+  },
+);
+onBeforeUnmount(() => {
+  clearTimeout(sudoTimer);
+  sudoTicket += 1;
+});
 
 const needsIdentity = computed(
   () => input.value.authMethod === "publickey" || input.value.authMethod === "password",
@@ -339,6 +408,26 @@ async function onSubmit() {
           </p>
         </div>
 
+        <!-- Запись сеансов этого сервера -->
+        <div class="sm:col-span-2">
+          <label class="block text-xs text-on-surface-muted mb-1" for="host-record-mode">
+            {{ t("hosts.form.recordMode") }}
+          </label>
+          <select
+            id="host-record-mode"
+            v-model="input.recordMode"
+            data-testid="host-record-mode"
+            class="w-full bg-surface-alt border border-edge rounded px-3 py-2 text-sm text-on-surface"
+          >
+            <option value="inherit">{{ t("hosts.form.recordInherit") }}</option>
+            <option value="always">{{ t("hosts.form.recordAlways") }}</option>
+            <option value="never">{{ t("hosts.form.recordNever") }}</option>
+          </select>
+          <p class="mt-1 text-[11px] text-on-surface-faint">
+            {{ t("hosts.form.recordModeHint") }}
+          </p>
+        </div>
+
         <!-- Color -->
         <div>
           <label class="block text-xs text-on-surface-muted mb-1">
@@ -445,6 +534,17 @@ async function onSubmit() {
         </div>
       </div>
 
+      <!-- Аватар: «Авто» или сгенерированная картинка. Только на этом устройстве. -->
+      <div>
+        <span class="block text-xs text-on-surface-muted mb-1">{{ t("hosts.form.avatar") }}</span>
+        <AvatarPicker
+          :model-value="input.avatar || null"
+          :name="input.name"
+          :os-id="props.hostId != null ? store.getHost(props.hostId)?.osId : null"
+          @update:model-value="input.avatar = $event ?? ''"
+        />
+      </div>
+
       <!-- Description -->
       <div>
         <label class="block text-xs text-on-surface-muted mb-1">
@@ -513,6 +613,28 @@ async function onSubmit() {
             <p class="mt-1 text-[11px] text-warning-text/90">
               {{ t("hosts.form.agentSudoReadWarning") }}
             </p>
+            <p class="mt-1 text-[11px] text-on-surface-muted" data-testid="host-agent-sudo-by-text">
+              {{ t("hosts.form.agentSudoByText") }}
+            </p>
+            <div
+              v-if="sudoProblems.length > 0"
+              role="status"
+              data-testid="host-agent-sudo-blocked"
+              class="mt-2 rounded border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning-text"
+            >
+              <p>{{ t("hosts.form.agentSudoBlocked") }}</p>
+              <ul class="mt-1 space-y-1.5">
+                <li v-for="problem in sudoProblems" :key="problem.index" data-testid="host-agent-sudo-problem" :data-code="problem.blockedCode">
+                  <code dir="ltr" class="block font-mono text-on-surface [overflow-wrap:anywhere] [unicode-bidi:isolate]">{{ visibleText(problem.line) }}</code>
+                  <span class="[overflow-wrap:anywhere]">
+                    <BlockedReason :code="problem.blockedCode" :arg="problem.blockedArg" :reason="problem.blockedReason" />
+                  </span>
+                </li>
+              </ul>
+            </div>
+            <p v-if="sudoCheckError" role="alert" class="mt-1 text-[11px] text-danger-text" data-testid="host-agent-sudo-check-error">
+              {{ t("hosts.form.agentSudoCheckFailed", { error: sudoCheckError }) }}
+            </p>
           </div>
 
           <!-- Заметки помощника (#217) -->
@@ -542,6 +664,27 @@ async function onSubmit() {
         
         </div>
       </div>
+
+      <!-- CI (#180): что привязано к этому серверу; настройка — на своей странице. -->
+      <section v-if="isEdit && hostId != null" class="rounded-r8 border border-edge px-3 py-2.5" data-testid="host-form-ci">
+        <div class="flex items-center gap-2">
+          <h3 class="text-xs font-semibold text-on-surface">{{ t("ci.title") }}</h3>
+          <button
+            type="button"
+            class="ml-auto text-xs text-accent-text underline decoration-dotted hover:no-underline"
+            data-testid="host-form-ci-open"
+            @click="openCiPage"
+          >
+            {{ t("ci.formOpen") }}
+          </button>
+        </div>
+        <ul v-if="ciLinks.length" class="mt-1.5 space-y-0.5">
+          <li v-for="link in ciLinks" :key="link.id" class="font-mono text-xs text-on-surface-muted" data-testid="host-form-ci-link">
+            {{ link.repo }}
+          </li>
+        </ul>
+        <p v-else class="mt-1 text-xs text-on-surface-muted" data-testid="host-form-ci-empty">{{ t("ci.formEmpty") }}</p>
+      </section>
 
       <!-- Actions -->
       <div class="flex items-center gap-3 pt-2">
@@ -573,6 +716,16 @@ async function onSubmit() {
       @update:open="agentConfirmOpen = $event"
       @confirm="confirmAgentAccess"
       @cancel="agentConfirmOpen = false"
+    />
+    <ConfirmDialog
+      :open="leaveOpen"
+      :title="t('ci.formLeaveTitle')"
+      :description="t('ci.formLeaveText')"
+      :confirm-label="t('ci.formLeave')"
+      :cancel-label="t('ci.formStay')"
+      @update:open="leaveOpen = $event"
+      @confirm="leaveToCi"
+      @cancel="leaveOpen = false"
     />
   </div>
 </template>

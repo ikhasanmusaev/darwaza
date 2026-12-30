@@ -1,15 +1,31 @@
 <script setup lang="ts">
 import { ref, onMounted } from "vue";
 import { useI18n } from "vue-i18n";
-import { Film, Trash2, RefreshCw } from "lucide-vue-next";
+import { useRouter } from "vue-router";
+import { Film, Play, Trash2, RefreshCw } from "lucide-vue-next";
 import { useRecordingsStore } from "../stores/recordings";
 import type { RecordingFile } from "../api/recordings";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import PageHeader from "../components/PageHeader.vue";
+import RecordingPlayer from "../components/RecordingPlayer.vue";
 import { errorText } from "../lib/errors";
 
 const { t } = useI18n();
 const store = useRecordingsStore();
+const router = useRouter();
+
+/** Запись, открытая в проигрывателе; `null` — список. */
+const playing = ref<RecordingFile | null>(null);
+
+function closePlayer() {
+  playing.value = null;
+  // Пока смотрели, идущая запись выросла или закрылась.
+  void store.refresh();
+}
+
+function openSettings() {
+  void router.push({ path: "/settings", query: { section: "ssh" } });
+}
 
 onMounted(() => store.refresh());
 
@@ -38,7 +54,7 @@ async function onConfirmDelete() {
   toDelete.value = null;
   if (!target) return;
   try {
-    await store.remove(target.path);
+    await store.remove(target.name);
   } catch (e) {
     error.value = errorText(e);
   }
@@ -46,7 +62,8 @@ async function onConfirmDelete() {
 </script>
 
 <template>
-  <div class="p-6">
+  <RecordingPlayer v-if="playing" :key="playing.path" :file="playing" @close="closePlayer" />
+  <div v-else class="p-6">
     <PageHeader :title="t('recordings.title')" :description="t('recordings.description')">
       <button
         type="button"
@@ -59,8 +76,17 @@ async function onConfirmDelete() {
       </button>
     </PageHeader>
 
-    <p v-if="store.dir" class="mb-4 font-mono text-mono text-on-surface-muted">
+    <p v-if="store.dir" class="mb-1 font-mono text-mono text-on-surface-muted">
       {{ store.dir }}
+    </p>
+    <!-- Записи сами не удаляются: сколько места занято, человек видит здесь.
+         Число считает ядро по всей папке; не посчитало — так и сказано, не «0». -->
+    <p v-if="!store.loading" class="mb-4 text-xs text-on-surface-muted">
+      <span v-if="store.totalBytes !== null" data-testid="recordings-folder-size">
+        {{ t("recordings.folderSize", { size: formatBytes(store.totalBytes) }) }}
+      </span>
+      <span v-else data-testid="recordings-folder-size-unknown">{{ t("recordings.folderSizeUnknown") }}</span>
+      {{ t("recordings.keptHint") }}
     </p>
 
     <div
@@ -80,7 +106,15 @@ async function onConfirmDelete() {
     >
       <Film :size="32" />
       <p class="text-sm">{{ t("recordings.empty") }}</p>
-      <p class="text-xs">{{ t("recordings.emptyHint") }}</p>
+      <p class="max-w-md text-center text-xs">{{ t("recordings.emptyHint") }}</p>
+      <button
+        type="button"
+        data-testid="recordings-open-settings"
+        class="mt-1 rounded-r8 bg-surface-alt px-3 py-1.5 text-xs text-on-surface hover:bg-surface-card"
+        @click="openSettings"
+      >
+        {{ t("recordings.openSettings") }}
+      </button>
     </div>
 
     <div v-else class="overflow-x-auto">
@@ -108,7 +142,9 @@ async function onConfirmDelete() {
           <tr
             v-for="file in store.files"
             :key="file.path"
-            class="h-16 border-b border-edge-subtle hover:bg-surface-alt"
+            data-testid="recording-row"
+            class="h-16 cursor-pointer border-b border-edge-subtle hover:bg-surface-alt"
+            @click="playing = file"
           >
             <td class="px-3 py-3">
               <div class="flex items-center gap-3">
@@ -138,13 +174,23 @@ async function onConfirmDelete() {
               {{ formatBytes(file.size) }}
             </td>
             <td class="px-3 py-3">
-              <div class="flex justify-end">
+              <div class="flex justify-end gap-1">
+                <button
+                  type="button"
+                  data-testid="recording-play"
+                  class="p-2 rounded-r8 hover:bg-surface-card text-on-surface-muted hover:text-on-surface"
+                  :title="t('recordings.open')"
+                  :aria-label="t('recordings.open')"
+                  @click.stop="playing = file"
+                >
+                  <Play :size="15" />
+                </button>
                 <button
                   type="button"
                   class="p-2 rounded-r8 hover:bg-danger-soft text-on-surface-muted hover:text-danger-text disabled:opacity-45"
                   :title="t('hosts.delete')"
                   :disabled="file.active"
-                  @click="toDelete = file"
+                  @click.stop="toDelete = file"
                 >
                   <Trash2 :size="15" />
                 </button>

@@ -6,7 +6,7 @@
 //! дублировать его в двух местах — верный способ получить два расходящихся
 //! формата.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{anyhow, Result};
 
@@ -37,19 +37,53 @@ pub fn random_nonce() -> Result<[u8; NONCE_LEN]> {
 
 /// Зашифровать. Возвращает `(nonce, ciphertext)`.
 pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    encrypt_with_aad(key, plaintext, &[])
+}
+
+/// Зашифровать с дополнительными данными (AAD): они не шифруются, но входят
+/// в тег, и шифртекст открывается только с теми же самыми. Пустые AAD —
+/// ровно обычное шифрование, байт в байт.
+pub fn encrypt_with_aad(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
     // Nonce обязан быть уникальным на каждое шифрование этим ключом:
     // повтор в GCM ломает конфиденциальность. Поэтому случайный, а не счётчик —
     // счётчик пришлось бы где-то хранить и синхронизировать между устройствами.
     let nonce_bytes = random_nonce()?;
     let ct = cipher(key)
-        .encrypt(&to_nonce(&nonce_bytes)?, plaintext)
+        .encrypt(
+            &to_nonce(&nonce_bytes)?,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| anyhow!("не удалось зашифровать"))?;
     Ok((nonce_bytes.to_vec(), ct))
 }
 
 pub fn decrypt(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    decrypt_with_aad(key, nonce, ciphertext, &[])
+}
+
+/// Расшифровать то, что зашифровано с AAD. Другие AAD — тот же отказ, что и
+/// неверный ключ.
+pub fn decrypt_with_aad(
+    key: &[u8; 32],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     cipher(key)
-        .decrypt(&to_nonce(nonce)?, ciphertext)
+        .decrypt(
+            &to_nonce(nonce)?,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         // Единственная причина отказа, которую можно показать наружу, —
         // «не сходится». Отличать «не тот ключ» от «данные испорчены» нельзя:
         // в GCM это одна и та же проверка тега.
@@ -65,6 +99,22 @@ mod tests {
         let key = [7u8; 32];
         let (nonce, ct) = encrypt(&key, b"hello").expect("шифрование");
         assert_eq!(decrypt(&key, &nonce, &ct).expect("расшифровка"), b"hello");
+    }
+
+    /// Пустые AAD совпадают с шифрованием без них: старые блобы читаются.
+    #[test]
+    fn aad_must_match_and_empty_aad_is_plain_encryption() {
+        let key = [7u8; 32];
+        let (nonce, ct) = encrypt_with_aad(&key, b"hello", b"hosts\0id-1").unwrap();
+        assert_eq!(
+            decrypt_with_aad(&key, &nonce, &ct, b"hosts\0id-1").unwrap(),
+            b"hello"
+        );
+        assert!(decrypt_with_aad(&key, &nonce, &ct, b"hosts\0id-2").is_err());
+        assert!(decrypt(&key, &nonce, &ct).is_err());
+
+        let (nonce, ct) = encrypt(&key, b"plain").unwrap();
+        assert_eq!(decrypt_with_aad(&key, &nonce, &ct, &[]).unwrap(), b"plain");
     }
 
     #[test]

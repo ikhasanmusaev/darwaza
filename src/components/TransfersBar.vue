@@ -9,6 +9,8 @@ import { errorText } from "../lib/errors";
 /**
  * Панель передач снизу окна (#124).
  *
+ * Здесь то, что идёт, ждёт или не удалось; готовое уходит в центр уведомлений.
+ *
  * Именно снизу, а не модалкой: передача не должна перекрывать работу — пока
  * файл качается, терминалом продолжают пользоваться.
  */
@@ -57,7 +59,13 @@ function etaLabel(item: TransferProgress): string {
   return t("transfers.eta", { time: clock });
 }
 
-const hasFinished = computed(() => store.items.some((i) => i.status !== "RUNNING"));
+/**
+ * Готовые передачи в полосе не держатся: о них сообщает центр уведомлений, и
+ * там же они остаются в истории. Сбой и отмена остаются строкой — у них здесь
+ * «Повторить» и причина.
+ */
+const rows = computed(() => store.items.filter((i) => i.status !== "DONE"));
+const hasFinished = computed(() => rows.value.some((i) => i.status !== "RUNNING"));
 
 async function onCancel(item: TransferProgress) {
   if (item.status === "RUNNING") {
@@ -70,7 +78,7 @@ async function onCancel(item: TransferProgress) {
 
 <template>
   <div
-    v-if="store.visible"
+    v-if="rows.length > 0 || store.queued.length > 0"
     data-testid="transfers-bar"
     class="shrink-0 border-t border-edge bg-surface-sidebar max-h-40 overflow-auto"
   >
@@ -97,7 +105,7 @@ async function onCancel(item: TransferProgress) {
 
     <ul>
       <li
-        v-for="item in store.items"
+        v-for="item in rows"
         :key="item.id"
         class="flex items-center gap-2 px-3 py-1.5"
         data-testid="transfer-row"

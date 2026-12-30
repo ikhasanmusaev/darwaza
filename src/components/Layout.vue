@@ -9,22 +9,39 @@ import HostKeyPromptDialog from "./HostKeyPromptDialog.vue";
 import CommandPalette from "./CommandPalette.vue";
 import ConflictDialog from "./ConflictDialog.vue";
 import SftpPanel from "./SftpPanel.vue";
+import CiPanel from "./CiPanel.vue";
+import { ciPanelOpen, ciPanelWide } from "../lib/ciPanel";
 import MasterUnlockGate from "./MasterUnlockGate.vue";
 import StartupFailureGate from "./StartupFailureGate.vue";
 import OnboardingGate from "./OnboardingGate.vue";
+import WhatsNewDialog from "./WhatsNewDialog.vue";
+import CloseTabsDialog from "./CloseTabsDialog.vue";
+import ExitDialog from "./ExitDialog.vue";
 import AgentPlanDialog from "./AgentPlanDialog.vue";
+import ShortcutsDialog from "./ShortcutsDialog.vue";
 import AgentTrustBar from "./AgentTrustBar.vue";
 import AgentReplacedBar from "./AgentReplacedBar.vue";
 import PlanResultDialog from "./PlanResultDialog.vue";
 import AuthPromptDialog from "./AuthPromptDialog.vue";
 import TransfersBar from "./TransfersBar.vue";
 import FileEditsBar from "./FileEditsBar.vue";
+import SyncHeldDeletesNotice from "./SyncHeldDeletesNotice.vue";
+import SyncRestoredNotice from "./SyncRestoredNotice.vue";
+import NotifyToasts from "./NotifyToasts.vue";
 import { useSessionsStore } from "../stores/sessions";
+import { useAgentQueueStore } from "../stores/agent_queue";
 import { useSftpStore } from "../stores/sftp";
+import { useAuditStore } from "../stores/audit";
+import { useMetricsStore } from "../stores/metrics";
+import { useRecordingsStore } from "../stores/recordings";
 import { useLayoutStore, type Divider } from "../stores/layout";
 import { useTransfersStore } from "../stores/transfers";
+import { useCiStore } from "../stores/ci";
 import { useMasterStore } from "../stores/master";
 import { useGlobalShortcuts } from "../lib/shortcuts";
+import { useTerminalFocus } from "../lib/terminalFocus";
+import { useNotifySources } from "../lib/notifySources";
+import { useUpdateCheck } from "../lib/updateCheck";
 import { subscribeAgentTerminal } from "../lib/agentTerminal";
 
 const { t } = useI18n();
@@ -44,11 +61,48 @@ useGlobalShortcuts();
  * любой момент, а не только когда открыт диалог плана.
  */
 let unlistenAgentTerminal: UnlistenFn | null = null;
+let unlistenAgentQueue: UnlistenFn | null = null;
+/** Ход и итог аудита сервера (#282): прогон идёт и тогда, когда его страница закрыта. */
+let unlistenAudit: UnlistenFn | null = null;
+let unlistenMetrics: UnlistenFn | null = null;
+let unlistenRecordings: UnlistenFn | null = null;
+// События программы — в центр уведомлений.
+useNotifySources();
+useUpdateCheck();
+
 onMounted(async () => {
+  // Папку терминала (OSC 7, #133) слушаем с запуска окна, а не с открытия
+  // панели файлов: иначе сообщение, пришедшее раньше, потерялось бы.
+  void sftp.initCwd();
   unlistenAgentTerminal = await subscribeAgentTerminal();
+  // Очередь агента (#318): значок «в очереди N» в списке серверов.
+  unlistenAgentQueue = await useAgentQueueStore().subscribe();
+  unlistenAudit = await useAuditStore().subscribe();
+  unlistenMetrics = await useMetricsStore().subscribe();
+  // Записи сеансов: что пишется сейчас, в том числе начатое ядром по настройке.
+  unlistenRecordings = await useRecordingsStore().subscribe();
 });
 onBeforeUnmount(() => {
   unlistenAgentTerminal?.();
+  unlistenAgentQueue?.();
+  unlistenAudit?.();
+  unlistenMetrics?.();
+  unlistenRecordings?.();
+});
+
+/**
+ * CI (#180): события о запусках слушаем всё время жизни окна — значок в списке
+ * серверов меняется и тогда, когда страница CI закрыта. Сами запросы делает
+ * ядро и только по привязанным репозиториям; без привязок здесь тишина.
+ */
+let unlistenCi: UnlistenFn | null = null;
+onMounted(async () => {
+  const ci = useCiStore();
+  unlistenCi = await ci.subscribe();
+  await Promise.all([ci.loadLinks(), ci.loadLatest()]);
+});
+onBeforeUnmount(() => {
+  unlistenCi?.();
 });
 
 /**
@@ -217,18 +271,26 @@ function startDrag(d: Divider, down: PointerEvent) {
 const sftpVisible = computed(
   () => sftp.panelOpen && activeSession.value?.status === "CONNECTED",
 );
+
+// Перешли на вкладку сервера — можно сразу печатать. После `useGlobalShortcuts`:
+// сочетания приложения разбираются раньше.
+useTerminalFocus(() => activeSession.value !== null && (sftpVisible.value || ciPanelOpen.value));
 </script>
 
 <template>
   <div class="h-full w-full flex">
     <Sidebar />
     <div class="flex-1 flex flex-col min-w-0">
+      <!-- Синхронизация ждёт решения об удалении (#292): не модально, но заметно -->
+      <SyncHeldDeletesNotice />
+      <!-- Запись вернулась после своего удаления (#316): сказано, пока человек не закроет -->
+      <SyncRestoredNotice />
       <TabsBar />
       <!-- «Доверие на время» для агента (#305) -->
       <AgentTrustBar />
       <!-- Агент заменил сборку самой Darwaza: сказано сразу и при следующем запуске. -->
       <AgentReplacedBar />
-      <main class="flex-1 overflow-hidden bg-canvas flex min-h-0">
+      <main class="relative flex-1 overflow-hidden bg-canvas flex min-h-0">
         <div
           ref="stage"
           class="flex-1 min-w-0 relative min-h-0"
@@ -291,14 +353,34 @@ const sftpVisible = computed(
         </div>
         </div>
 
+        <!-- Панель CI (#180): сборки репозиториев сервера активной вкладки -->
+        <div
+          v-if="ciPanelOpen && activeSession"
+          data-side-panel
+          tabindex="-1"
+          class="shrink-0 focus:outline-none"
+          :class="ciPanelWide ? 'w-[60%] max-w-[900px] min-w-[420px]' : 'w-[380px]'"
+        >
+          <CiPanel :key="activeSession.hostId" :host-id="activeSession.hostId" @close="ciPanelOpen = false" />
+        </div>
+
         <!-- Файловый браузер SFTP (#122) -->
-        <div v-if="sftpVisible && activeSession" class="w-[60%] max-w-[900px] min-w-[420px] shrink-0">
+        <div
+          v-if="sftpVisible && activeSession"
+          data-side-panel
+          tabindex="-1"
+          class="w-[60%] max-w-[900px] min-w-[420px] shrink-0 focus:outline-none"
+        >
           <SftpPanel
             :key="activeSession.sessionId"
             :session-id="activeSession.sessionId"
             @close="sftp.panelOpen = false"
           />
         </div>
+
+        <!-- Центр уведомлений: всплывашки в углу рабочей области — над полосами
+             передач и правок, а не поверх их кнопок. История — под колокольчиком. -->
+        <NotifyToasts />
       </main>
 
       <!-- Правки файлов сервера в своём редакторе (#271) -->
@@ -317,13 +399,19 @@ const sftpVisible = computed(
 
     <!-- Command Palette — Ctrl+K (#142) -->
     <CommandPalette />
+    <ShortcutsDialog />
     <!-- «Такое имя уже есть» перед передачей файлов -->
     <ConflictDialog />
+    <!-- Закрытие вкладки, на которой идёт передача или запись -->
+    <CloseTabsDialog />
 
     <OnboardingGate />
+    <WhatsNewDialog />
 
     <!-- Разблокировка мастер-паролем при старте (#112) -->
     <MasterUnlockGate />
     <StartupFailureGate />
+    <!-- «Закрыть Darwaza?» — поверх всего, и экрана разблокировки тоже -->
+    <ExitDialog />
   </div>
 </template>

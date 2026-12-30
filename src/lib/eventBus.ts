@@ -18,11 +18,15 @@ const EVT_AUTH_PROMPT = "session:auth_prompt"; // интерактивная а�
 
 export interface HostKeyPromptPayload {
   sessionId: string;
+  /** Номер самого вопроса: у звеньев цепочки номер сессии общий. */
+  promptId: string;
   hostname: string;
   keyType: string;
   fingerprint: string;
   kind: "new" | "changed";
   previousFingerprint?: string;
+  /** Этот ключ вы уже убирали на этом устройстве (и для нового, и для изменившегося ключа). */
+  previouslyForgotten?: boolean;
 }
 
 export interface SessionBusHandlers {

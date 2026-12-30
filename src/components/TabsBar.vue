@@ -17,19 +17,30 @@ import {
 } from "lucide-vue-next";
 import TabContextMenu from "./TabContextMenu.vue";
 import { useSessionsStore } from "../stores/sessions";
+import { useHostsStore } from "../stores/hosts";
+import HostAvatar from "./HostAvatar.vue";
 import { useSftpStore } from "../stores/sftp";
+import { useCiStore } from "../stores/ci";
+import { ciPanelOpen, toggleCiPanel } from "../lib/ciPanel";
+import { Workflow } from "lucide-vue-next";
 import { useRecordingsStore } from "../stores/recordings";
 import { useBookmarksStore } from "../stores/bookmarks";
 import { useLayoutStore } from "../stores/layout";
 import { useCommandPaletteStore } from "../stores/command-palette";
+import NotifyBell from "./NotifyBell.vue";
 import { sshApi, type SessionStatus } from "../api/ssh";
 import { errorText } from "../lib/errors";
+import { closeTabs } from "../lib/closeTabs";
 import { linkView } from "../lib/linkQuality";
 import { shortcutLabel } from "../lib/platform";
+import { focusActiveTerminal } from "../lib/terminalFocus";
 
 const { t } = useI18n();
 const store = useSessionsStore();
+const hosts = useHostsStore();
 const sftp = useSftpStore();
+const ciStore = useCiStore();
+const hasCi = computed(() => !!store.activeSession && ciStore.linksOf(store.activeSession.hostId).length > 0);
 const recordings = useRecordingsStore();
 const bookmarks = useBookmarksStore();
 const layout = useLayoutStore();
@@ -158,6 +169,20 @@ function commitRename() {
   if (!id) return;
   renamingId.value = null;
   store.rename(id, renameValue.value);
+  focusAfterRename();
+}
+
+function cancelRename() {
+  renamingId.value = null;
+  focusAfterRename();
+}
+
+/**
+ * Отдельной задачей: поле могли покинуть щелчком по другому полю, и фокус туда
+ * ещё не перешёл — его нельзя перехватить.
+ */
+function focusAfterRename() {
+  setTimeout(() => void focusActiveTerminal(), 0);
 }
 
 function goLibrary() {
@@ -179,13 +204,15 @@ function selectSession(id: string, e: MouseEvent) {
     return;
   }
   layout.reset();
+  // Щелчок по уже открытой вкладке: сама вкладка не меняется, а печатать хотят в терминале.
+  if (id === store.activeSessionId) void focusActiveTerminal({ switched: true, toTerminal: true });
   store.setActive(id);
 }
 
 /** Вызывается и по клику, и по Enter/Space на крестике — отсюда общий Event. */
 async function closeSession(id: string, e: Event) {
   e.stopPropagation();
-  await store.close(id);
+  await closeTabs([id], () => store.close(id));
 }
 
 /**
@@ -201,7 +228,7 @@ async function closeByMiddleClick(id: string, e: MouseEvent) {
   if (e.button !== 1) return;
   e.preventDefault();
   e.stopPropagation();
-  await store.close(id);
+  await closeTabs([id], () => store.close(id));
 }
 
 function statusIndicatorClass(status: SessionStatus): string {
@@ -287,8 +314,9 @@ function onDrop(e: DragEvent, toIndex: number) {
           ? 'bg-surface-alt text-on-surface'
           : 'text-on-surface-muted hover:bg-surface-alt hover:text-on-surface',
         dragOverIndex === idx ? 'opacity-70' : '',
+        s.agentOpened ? 'ring-1 ring-inset ring-accent' : '',
       ]"
-      :title="s.title ?? s.hostLabel"
+      :title="s.agentOpened ? t('tabs.byAgentHint') : (s.title ?? s.hostLabel)"
       @auxclick="closeByMiddleClick(s.sessionId, $event)"
       @click="selectSession(s.sessionId, $event)"
       @dragstart="onDragStart($event, s.sessionId)"
@@ -305,6 +333,13 @@ function onDrop(e: DragEvent, toIndex: number) {
       />
       <AlertTriangle v-else-if="s.status === 'FAILED'" :size="12" class="text-danger" />
       <span v-else class="w-2 h-2 rounded-full shrink-0" :class="statusIndicatorClass(s.status)" />
+      <!-- Аватар хоста: по нему вкладку находят быстрее, чем по названию. -->
+      <HostAvatar
+        :name="s.hostLabel"
+        :avatar="hosts.getHost(s.hostId)?.avatar"
+        :os-id="hosts.getHost(s.hostId)?.osId"
+        :size="16"
+      />
 
       <input
         v-if="renamingId === s.sessionId"
@@ -315,11 +350,27 @@ function onDrop(e: DragEvent, toIndex: number) {
         @click.stop
         @mousedown.stop
         @keydown.enter.stop.prevent="commitRename"
-        @keydown.esc.stop.prevent="renamingId = null"
+        @keydown.esc.stop.prevent="cancelRename"
         @keydown.space.stop
         @blur="commitRename"
       />
       <span v-else class="truncate">{{ s.title ?? s.hostLabel }}</span>
+      <!-- Вкладку открыл агент, человек в неё ещё не заходил. -->
+      <span
+        v-if="s.agentOpened"
+        data-testid="tab-by-agent"
+        class="shrink-0 rounded-r6 bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent-text"
+        >{{ t("tabs.byAgent") }}</span
+      >
+      <!-- Идёт запись сеанса: видно на самой вкладке, а не только на кнопке REC. -->
+      <span
+        v-if="recordings.isRecording(s.sessionId)"
+        data-testid="tab-recording"
+        role="img"
+        class="h-2 w-2 shrink-0 rounded-full bg-danger"
+        :aria-label="t('recordings.active')"
+        :title="t('recordings.active')"
+      />
 
       <span
         v-if="store.unread[s.sessionId] > 0 && s.sessionId !== store.activeSessionId"
@@ -398,6 +449,25 @@ function onDrop(e: DragEvent, toIndex: number) {
       <span>{{ t("recordings.short") }}</span>
     </button>
 
+    <!-- CI (#180): кнопка есть только у вкладки сервера с привязанным репозиторием. -->
+    <button
+      v-if="hasCi"
+      type="button"
+      data-testid="ci-toggle"
+      class="mr-1 inline-flex items-center gap-1.5 px-2 h-7 rounded-r6 text-xs shrink-0"
+      :class="
+        ciPanelOpen
+          ? 'bg-surface-alt text-on-surface'
+          : 'text-on-surface-muted hover:bg-surface-alt hover:text-on-surface'
+      "
+      :aria-pressed="ciPanelOpen"
+      :title="t('ci.panelToggle')"
+      @click="toggleCiPanel()"
+    >
+      <Workflow :size="14" />
+      <span>{{ t("ci.title") }}</span>
+    </button>
+
     <button
       v-if="canBrowseFiles"
       type="button"
@@ -425,6 +495,8 @@ function onDrop(e: DragEvent, toIndex: number) {
       <Search :size="14" />
       <kbd class="font-mono text-[10px]">{{ shortcutLabel("K") }}</kbd>
     </button>
+
+    <NotifyBell />
 
     <div
       v-if="store.activeSession?.status === 'CONNECTED'"

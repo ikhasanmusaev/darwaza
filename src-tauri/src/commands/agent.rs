@@ -15,13 +15,34 @@ pub async fn agent_plans_pending(state: State<'_, AppState>) -> Result<Vec<Pendi
     Ok(state.plans.list().await)
 }
 
+/// Какие строки списка `sudo` приложение не выполнит. Только проверка: к
+/// серверу не обращается, ничего не сохраняет.
+#[tauri::command]
+pub async fn agent_sudo_list_check(
+    lines: Vec<String>,
+) -> Result<Vec<crate::agent::safety::SudoLineProblem>, String> {
+    Ok(crate::agent::safety::sudo_list_problems(&lines))
+}
+
 /// Подтвердить план.
 ///
 /// `false` означает, что плана уже нет: агент не дождался и ушёл, или
 /// подтвердили дважды. Это не ошибка — окну надо просто убрать карточку.
+///
+/// `beside_job_id` — номер идущей задачи, которая была названа в окне в момент
+/// нажатия (`queue.beside.jobId`); `null` — не названа.
 #[tauri::command]
-pub async fn agent_plan_approve(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let answered = state.plans.resolve(&id, PlanVerdict::Approved).await;
+pub async fn agent_plan_approve(
+    state: State<'_, AppState>,
+    id: String,
+    beside_job_id: Option<String>,
+) -> Result<bool, String> {
+    let verdict = match beside_job_id {
+        Some(job) => PlanVerdict::ApprovedBeside(job),
+        None => PlanVerdict::Approved,
+    };
+    let answered = state.plans.resolve(&id, verdict).await;
+    crate::notify_actions::close_for_plan(&id);
     info!(target: "agent", "план {id} подтверждён: {answered}");
     Ok(answered)
 }
@@ -51,6 +72,10 @@ pub async fn agent_plans_reject_all(
     for id in &ids {
         emit_plan_gone(&app, id, PlanGoneReason::Rejected);
     }
+    // «Отключить агента от всего» снимает и подтверждённое, что ждёт в очереди.
+    for host_id in state.queue.clear_all("агент отключён человеком") {
+        crate::agent::queue::emit_snapshot(&app, &state.queue, host_id);
+    }
     let count = ids.len();
     info!(target: "agent", "отклонено планов разом: {count}");
     Ok(count)
@@ -73,11 +98,21 @@ pub fn announce_trust(app: &AppHandle, state: &AppState) {
     }
 }
 
-/// Снять всё доверие: выход из аккаунта, блокировка хранилища, смена аккаунта.
+/// Снять всё доверие и очистить очередь агента: выход из аккаунта, блокировка
+/// хранилища, смена аккаунта. Подтверждённое прежним входом не должно ждать в
+/// очереди и стартовать под другим.
 pub fn revoke_all_trust(app: &AppHandle, state: &AppState) {
+    clear_agent_queue(app, state, "смена входа или блокировка хранилища");
     if state.trust.revoke_all() {
         info!(target: "agent", "доверие на время снято со всех серверов");
         announce_trust(app, state);
+    }
+}
+
+/// Снять ждущие задачи очереди агента и сообщить окну.
+pub fn clear_agent_queue(app: &AppHandle, state: &AppState, reason: &str) {
+    for host_id in state.queue.clear_all(reason) {
+        crate::agent::queue::emit_snapshot(app, &state.queue, host_id);
     }
 }
 

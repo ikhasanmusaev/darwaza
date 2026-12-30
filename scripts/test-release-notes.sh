@@ -132,5 +132,24 @@ run scripts/check-versions.sh v0.2.0 >/dev/null && ok "check-versions прохо
 run scripts/check-versions.sh v0.2.0-rc1 >/dev/null && ok "метка -rc1 сверяется с версией 0.2.0" || bad "метка -rc1 не принята"
 if run scripts/check-versions.sh v0.3.0-rc1 >/dev/null 2>&1; then bad "метка v0.3.0-rc1 принята при версии 0.2.0"; else ok "чужая метка -rc отвергается"; fi
 
+# 6. Слишком длинное описание GitHub не примет: первый раздел остаётся целиком,
+# у прочих пунктов — жирное начало, в конце ссылка на полный журнал.
+fixture
+python3 - "$tmp" <<'PY'
+import sys
+for f, title in (("CHANGELOG.md", "Before"), ("CHANGELOG_ru.md", "Перед"), ("CHANGELOG_uz.md", "Oldin")):
+    p = f"{sys.argv[1]}/{f}"
+    s = open(p, encoding="utf8").read()
+    items = "".join(f"- **Пункт {i}.** подробность " + "ы" * 400 + "\n" for i in range(100))
+    body = f"### {title}\n- **Важно.** целиком\n\n### Added\n{items}"
+    s = s.replace("## [0.2.0] — 2026-12-01\n", "## [0.2.0] — 2026-12-01\n\n" + body, 1)
+    open(p, "w", encoding="utf8").write(s)
+PY
+out=$(run scripts/release-notes.sh 0.2.0)
+[ "$(printf '%s' "$out" | wc -c)" -lt 120000 ] && ok "длинное описание укорочено" || bad "длинное описание не укорочено"
+[ "$(printf '%s\n' "$out" | grep -c '^- \*\*Важно\.\*\* целиком$')" -eq 3 ] && ok "первый раздел остался целиком" || bad "первый раздел потерял текст"
+[ "$(printf '%s\n' "$out" | grep -cE '^- Пункт [0-9]+\.$')" -eq 300 ] && ok "все пункты на месте" || bad "часть пунктов потеряна"
+[ "$(printf '%s\n' "$out" | grep -c '/blob/v0.2.0/CHANGELOG')" -eq 3 ] && ok "есть ссылки на полный журнал" || bad "нет ссылок на полный журнал"
+
 [ "$fails" -eq 0 ] || { echo "Провалов: $fails" >&2; exit 1; }
 echo "Всё сошлось."

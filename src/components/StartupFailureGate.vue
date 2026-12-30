@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 import { AlertTriangle } from "lucide-vue-next";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getStartupFailure, listenStartupFailure, type StartupFailure } from "../api/startup";
+import { useGateFlag } from "../lib/gates";
 
 /**
  * Экран отказа на старте (#168).
@@ -17,6 +18,7 @@ import { getStartupFailure, listenStartupFailure, type StartupFailure } from "..
  */
 const { t } = useI18n();
 const failure = ref<StartupFailure | null>(null);
+useGateFlag("startupFailure", () => failure.value !== null);
 let unlisten: UnlistenFn | null = null;
 
 onMounted(async () => {

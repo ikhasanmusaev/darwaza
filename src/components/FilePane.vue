@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   ArrowUp,
@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   Info,
   FileSearch,
+  FolderSearch,
   SquareArrowOutUpRight,
   ArrowRight,
   ArrowLeft,
@@ -23,6 +24,9 @@ import { useFilesStore, type FileEntry, type Side } from "../stores/files";
 import { useHostsStore } from "../stores/hosts";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import FileListPane from "./FileListPane.vue";
+import FileSearchPanel from "./FileSearchPanel.vue";
+import type { SearchFound } from "../api/file_search";
+import type { TreeEndpoint } from "../api/transfers";
 import FilePropsDialog from "./FilePropsDialog.vue";
 import FilePreviewDialog from "./FilePreviewDialog.vue";
 import DragOutBar from "./DragOutBar.vue";
@@ -42,6 +46,11 @@ const sftp = useSftpStore();
 const files = useFilesStore();
 const hosts = useHostsStore();
 const pane = computed(() => files.pane(props.side));
+/**
+ * Соединения под панелью нет (#134): идёт переподключение или попытки
+ * кончились. Список остаётся на экране, но действовать с ним нечем.
+ */
+const offline = computed(() => pane.value.reconnecting || pane.value.connectionLost);
 
 /** Значение выпадающего списка: «local», «host:<id>» или пусто. */
 const sourceValue = computed(() => {
@@ -232,6 +241,48 @@ function onSelection(state: SelectionState<FileEntry>) {
   pane.value.selected = state.anchor;
 }
 
+/**
+ * Поиск по имени в подпапках. Панель поиска встаёт на место списка и, раз
+ * открытая, хранит результаты: к ним можно вернуться после перехода.
+ */
+const searchOpen = ref(false);
+const searchMounted = ref(false);
+const searchNotice = ref<string | null>(null);
+const searchPanel = ref<InstanceType<typeof FileSearchPanel> | null>(null);
+const searchSource = computed<TreeEndpoint | null>(() => {
+  const p = pane.value;
+  if (p.source?.kind === "local") return { kind: "local" };
+  return p.source && p.sessionId ? { kind: "remote", sessionId: p.sessionId } : null;
+});
+function toggleSearch() {
+  searchOpen.value = !searchOpen.value;
+  if (!searchOpen.value) return;
+  searchMounted.value = true;
+  searchNotice.value = null;
+  void nextTick(() => searchPanel.value?.focus());
+}
+// Другой сервер или другой сеанс — прежние результаты к нему не относятся.
+watch(
+  () => [pane.value.source, pane.value.sessionId],
+  () => {
+    searchOpen.value = false;
+    searchMounted.value = false;
+  },
+);
+
+/** Открыть папку найденной записи и встать на неё в списке. */
+async function onReveal(found: SearchFound) {
+  searchNotice.value = null;
+  if (!(await files.reveal(props.side, found.path))) {
+    // Пока шёл поиск, запись могли удалить или переименовать.
+    searchNotice.value = t("files.searchGone", { name: found.name });
+    return;
+  }
+  searchOpen.value = false;
+  await nextTick();
+  await listPane.value?.revealRow(found.path);
+}
+
 const {
   targets: toDelete,
   counting: deleteCounting,
@@ -274,6 +325,7 @@ function onDragEnd() {
 }
 function canDrop(): boolean {
   const dragging = files.dragging;
+  if (offline.value) return false;
   return !!dragging && dragging.side !== props.side && files.canTransfer(dragging.side, dragging.entries);
 }
 function onDragOver(event: DragEvent) {
@@ -306,7 +358,15 @@ async function onDrop() {
         <option value="local">{{ t("sftp.local") }}</option>
         <option v-for="host in hosts.hosts" :key="host.id" :value="`host:${host.id}`">{{ host.name }}</option>
       </select>
-      <template v-if="pane.source && !pane.connecting">
+      <!-- Пока соединение возвращается (#134), действия недоступны; источник
+           сменить можно. `contents` — чтобы обёртка не ломала строку кнопок. -->
+      <div
+        v-if="pane.source && !pane.connecting"
+        class="contents"
+        :class="offline ? '[&>button]:opacity-40' : ''"
+        :inert="offline"
+        :data-testid="`files-actions-${side}`"
+      >
         <button type="button" class="p-1 rounded hover:bg-surface-alt text-on-surface-muted" :title="t('sftp.up')" :data-testid="`files-up-${side}`" @click="files.up(side)">
           <ArrowUp :size="14" />
         </button>
@@ -321,6 +381,9 @@ async function onDrop() {
         </button>
         <button type="button" class="p-1 rounded hover:bg-surface-alt text-on-surface-muted disabled:opacity-40" :title="t('filePreview.open')" :aria-label="t('filePreview.open')" :disabled="!previewTarget" :data-testid="`files-preview-${side}`" @click="previewOf = previewTarget">
           <FileSearch :size="14" />
+        </button>
+        <button type="button" class="p-1 rounded hover:bg-surface-alt disabled:opacity-40" :class="searchOpen ? 'bg-surface-alt text-on-surface' : 'text-on-surface-muted'" :title="t('files.searchOpen')" :aria-label="t('files.searchOpen')" :aria-pressed="searchOpen" :disabled="!pane.path || !searchSource" :data-testid="`files-search-open-${side}`" @click="toggleSearch">
+          <FolderSearch :size="14" />
         </button>
         <button type="button" class="p-1 rounded hover:bg-surface-alt text-on-surface-muted disabled:opacity-40" :title="t('fileProps.title')" :aria-label="t('fileProps.title')" :disabled="pane.picked.length !== 1" :data-testid="`files-props-${side}`" @click="openProps">
           <Info :size="14" />
@@ -355,7 +418,54 @@ async function onDrop() {
           <component :is="rootBusy ? Loader2 : ShieldAlert" :size="12" :class="rootBusy ? 'animate-spin' : ''" />
           root
         </button>
-      </template>
+      </div>
+    </div>
+
+    <div
+      v-if="pane.reconnecting"
+      class="flex items-center gap-2 px-2 py-1.5 border-b border-edge bg-surface-alt text-on-surface text-xs"
+      role="status"
+      :data-testid="`files-reconnecting-${side}`"
+    >
+      <Loader2 :size="13" class="shrink-0 animate-spin" />
+      <span>{{ t("files.reconnecting") }}</span>
+    </div>
+    <!--
+      Соединение закрыл сам человек (вкладку или «отключить»): это не сбой —
+      спокойная строка и та же кнопка. Сама панель заново не подключается.
+    -->
+    <div
+      v-else-if="pane.connectionLost && pane.closedByPerson"
+      class="flex items-start gap-2 px-2 py-1.5 border-b border-edge bg-surface-alt text-on-surface-muted text-xs"
+      role="status"
+      :data-testid="`files-closed-${side}`"
+    >
+      <span class="flex-1 min-w-0 break-words">{{ t("files.connectionClosed") }}</span>
+      <button
+        type="button"
+        class="shrink-0 px-2 py-0.5 rounded-r6 border border-edge text-on-surface hover:bg-surface-card"
+        :data-testid="`files-reconnect-${side}`"
+        @click="files.reconnect(side)"
+      >
+        {{ t("files.reconnect") }}
+      </button>
+    </div>
+    <!-- Попытки кончились: причина и кнопка. Список под ней — каким был до обрыва. -->
+    <div
+      v-else-if="pane.connectionLost"
+      class="flex items-start gap-2 px-2 py-1.5 border-b border-danger/40 bg-danger-soft text-danger-text text-xs"
+      role="alert"
+      :data-testid="`files-lost-${side}`"
+    >
+      <span class="flex-1 min-w-0 break-words">{{ pane.error || t("files.connectionLost") }}</span>
+      <button
+        type="button"
+        class="shrink-0 px-2 py-0.5 rounded-r6 border border-danger/40 hover:bg-surface-card"
+        :data-testid="`files-reconnect-${side}`"
+        @click="files.reconnect(side)"
+      >
+        {{ t("files.reconnect") }}
+      </button>
     </div>
 
     <div v-if="pane.root" class="flex items-center gap-2 px-2 py-1.5 border-b border-danger/40 bg-danger-soft text-danger-text text-xs" :data-testid="`files-root-banner-${side}`">
@@ -406,6 +516,29 @@ async function onDrop() {
       <button type="submit" class="px-2 py-1 text-xs rounded-r6 bg-accent text-on-accent" :disabled="!promptValue.trim()">OK</button>
     </form>
 
+    <!-- При переподключении список остаётся на экране, но приглушён и не
+         отвечает: записи могли измениться, а соединения для действий нет. -->
+    <div
+      class="flex flex-1 min-h-0 flex-col transition-opacity"
+      :class="offline ? 'opacity-50' : ''"
+      :inert="offline"
+      :data-testid="`files-body-${side}`"
+    >
+    <FileSearchPanel
+      v-if="searchMounted && searchSource"
+      v-show="searchOpen"
+      ref="searchPanel"
+      :side="side"
+      :source="searchSource"
+      :root="pane.path"
+      :include-hidden="sftp.showHidden"
+      :offline="offline"
+      :notice="searchNotice"
+      @reveal="onReveal"
+      @close="searchOpen = false"
+    />
+    <!-- Список остаётся в дереве под поиском: фильтр, сортировка и место прокрутки целы. -->
+    <div v-show="!searchOpen" class="contents">
     <FileListPane
       ref="listPane"
       :entries="pane.entries"
@@ -422,11 +555,12 @@ async function onDrop() {
       :loading="pane.loading || pane.connecting"
       :loading-text="pane.connecting ? t('files.connecting') : t('common.loading')"
       :loading-test-id="pane.connecting ? `files-connecting-${side}` : undefined"
-      :error="pane.error"
+      :error="pane.connectionLost ? null : pane.error"
       :error-test-id="`files-error-${side}`"
       :drop-hover="dropHover || osDropHover"
       :added="pane.added"
       :added-seq="pane.addedSeq"
+      :bookmarks-host="pane.source ? (pane.source.kind === 'host' ? pane.source.hostId : null) : undefined"
       @selection-change="onSelection"
       @enter="onEnter"
       @up="files.up(side)"
@@ -440,6 +574,19 @@ async function onDrop() {
       @dragleave="dropHover = false"
       @drop="onDrop"
     />
+    <!-- Ядро не показывает записи с недопустимыми именами (действие над такой
+         пошло бы по чужому пути). Молчать об этом нельзя: список неполон. -->
+    <p
+      v-if="pane.hidden > 0"
+      class="shrink-0 px-2 py-1 border-t border-edge bg-warning-soft text-on-surface text-xs"
+      role="status"
+      :data-testid="`files-skipped-${side}`"
+      :data-count="pane.hidden"
+    >
+      {{ t("files.hiddenEntries", { n: pane.hidden }) }}
+    </p>
+    </div>
+    </div>
 
     <FilePropsDialog :side="side" :entry="propsOf" @close="propsOf = null" />
     <FilePreviewDialog :side="side" :entry="previewOf" @close="previewOf = null" />

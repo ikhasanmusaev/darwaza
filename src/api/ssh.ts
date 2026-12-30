@@ -44,11 +44,15 @@ export interface SessionSnapshot {
 
 // Payloads событий от backend (см. `SessionEvent` в src-tauri/src/ssh/session.rs)
 
+/** Почему сессия закрылась (`CloseReason` в Rust, только у `CLOSED`). */
+export type CloseReason = "person" | "shell" | "lost";
+
 export interface SessionStatusPayload {
   event: "status";
   sessionId: string;
   status: SessionStatus;
   error?: string;
+  reason?: CloseReason;
 }
 
 export interface SessionDataPayload {
@@ -67,8 +71,9 @@ export interface SessionClosedPayload {
 export const sshApi = {
   configPreview: () => invoke<SshConfigPreview>("ssh_config_preview"),
 
-  connect: (hostId: number) =>
-    invoke<ConnectResponse>("ssh_connect", { hostId }),
+  /** `byUser` — подключается человек, а не агент и не восстановление вкладок. */
+  connect: (hostId: number, byUser: boolean) =>
+    invoke<ConnectResponse>("ssh_connect", { hostId, byUser }),
 
   send: (sessionId: string, data: Uint8Array) =>
     invoke<void>("ssh_send", { sessionId, data: Array.from(data) }),

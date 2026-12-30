@@ -12,10 +12,13 @@
 //! доступном только владельцу.
 
 pub mod diff;
+pub mod queue;
 pub mod safety;
+pub mod secrets;
 pub mod tools;
 pub mod transfer;
 pub mod trust;
+pub mod weight;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -279,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn the_caller_reaches_the_handler_and_stays_empty_when_unnamed() {
         let (client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve_connection(server, Arc::new(WhoAsked), "tok".into()));
+        let task = tokio::spawn(serve_connection(server, Arc::new(WhoAsked), "tok".into(), None));
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
 
@@ -334,6 +337,7 @@ mod tests {
             server,
             Arc::new(WaitsForLeave(tx)),
             "tok".into(),
+            None,
         ));
         client
             .write_all(b"{\"token\":\"tok\",\"method\":\"hosts.plan\"}\n")
@@ -353,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn connection_logic_works_over_any_byte_stream() {
         let (client, server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(serve_connection(server, Arc::new(Echo), "tok".into()));
+        let task = tokio::spawn(serve_connection(server, Arc::new(Echo), "tok".into(), None));
 
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
@@ -622,8 +626,9 @@ pub async fn serve_pipe(
             };
             let handler = handler.clone();
             let token = token.clone();
+            let peer = known_pid(crate::winsec::client_process_id(&connected).ok());
             tokio::spawn(async move {
-                if let Err(e) = serve_connection(connected, handler, token).await {
+                if let Err(e) = serve_connection(connected, handler, token, peer).await {
                     warn!(target: "agent", "соединение оборвалось: {e}");
                 }
             });
@@ -684,8 +689,12 @@ pub async fn serve_at(
                 Ok((stream, _)) => {
                     let handler = handler.clone();
                     let token = token.clone();
+                    // Номер процесса называет система: `SO_PEERCRED` на Linux,
+                    // `LOCAL_PEEREPID` на macOS.
+                    let pid = stream.peer_cred().ok().and_then(|c| c.pid());
+                    let peer = known_pid(pid.and_then(|p| u32::try_from(p).ok()));
                     tokio::spawn(async move {
-                        if let Err(e) = serve_connection(stream, handler, token).await {
+                        if let Err(e) = serve_connection(stream, handler, token, peer).await {
                             warn!(target: "agent", "соединение оборвалось: {e}");
                         }
                     });
@@ -718,12 +727,19 @@ fn restrict_socket(_path: &std::path::Path) -> Result<()> {
 /// Сколько запросов одного соединения ждут, пока выполняется текущий.
 const MAX_QUEUED: usize = 16;
 
+/// Ноль система отвечает, когда процесс на том конце ей не виден (агент в своём
+/// пространстве процессов, песочница): это «узнать не удалось».
+fn known_pid(pid: Option<u32>) -> Option<u32> {
+    pid.filter(|p| *p != 0)
+}
+
 /// Обслужить одно соединение. Не знает, что под ним — сокет unix или канал
-/// Windows: нужен только поток байтов.
+/// Windows: нужен только поток байтов. `peer` — номер процесса на том конце.
 async fn serve_connection<S>(
     stream: S,
     handler: Arc<dyn AgentHandler>,
     token: String,
+    peer: Option<u32>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -751,7 +767,10 @@ where
         }
         let response = match authorize(&token, &line) {
             Ok(request) => {
-                let caller = Caller::from_request(&request);
+                let caller = Caller {
+                    peer,
+                    ..Caller::from_request(&request)
+                };
                 let work = CALLER.scope(
                     caller,
                     CALLER_LEFT.scope(
@@ -801,6 +820,10 @@ pub struct Caller {
     pub client: String,
     pub agent: String,
     pub session: String,
+    /// Процесс на том конце соединения — со слов системы, не из запроса.
+    /// Только для порядка задач в очереди сервера: на доверие, видимость и
+    /// журнал не влияет.
+    pub peer: Option<u32>,
 }
 
 impl Caller {
@@ -811,6 +834,7 @@ impl Caller {
             client: shown(request.client.as_deref()),
             agent: shown(request.agent.as_deref()),
             session: shown(request.session.as_deref()),
+            peer: None,
         };
         if caller.session.is_empty() {
             // Агент (`darwaza-mcp`) всегда присылает сессию: пусто здесь значит,
@@ -838,7 +862,6 @@ pub(crate) fn is_invisible(c: char) -> bool {
             | 0x3164
             | 0xFE00..=0xFE0F
             | 0xFFA0
-            | 0xE0100..=0xE01EF
             | 0x0600..=0x0605
             | 0x061C
             | 0x06DD
@@ -848,14 +871,17 @@ pub(crate) fn is_invisible(c: char) -> bool {
             | 0x180E
             | 0x200B..=0x200F
             | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
+            | 0x2060..=0x206F
             | 0xFEFF
             | 0xFFF9..=0xFFFB
             | 0x110BD
             | 0x110CD
-            | 0xE0001
-            | 0xE0020..=0xE007F
+            | 0x13430..=0x1343F
+            | 0x16FE4
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D159
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
     )
 }
 
@@ -909,6 +935,31 @@ tokio::task_local! {
 ///
 /// Нужна ожиданию решения: план ушедшего агента подтверждать нельзя — итог
 /// увидеть некому, а остановить его уже не сможет тот, кто его придумал.
+/// Выполнить `work` с теми же «кто звонит» и «ушёл ли он», что у текущего
+/// запроса: задача, вынесенная в свою (`spawn`), иначе их потеряла бы.
+pub async fn with_caller<F: std::future::Future>(
+    caller: Caller,
+    left: Option<tokio::sync::watch::Receiver<bool>>,
+    work: F,
+) -> F::Output {
+    CALLER
+        .scope(caller, async move {
+            match left {
+                Some(left) => CALLER_LEFT.scope(left, work).await,
+                None => work.await,
+            }
+        })
+        .await
+}
+
+/// Текущие «кто звонит» и «ушёл ли он» — для `with_caller`.
+pub fn current_caller() -> (Caller, Option<tokio::sync::watch::Receiver<bool>>) {
+    (
+        CALLER.try_with(Clone::clone).unwrap_or_default(),
+        CALLER_LEFT.try_with(Clone::clone).ok(),
+    )
+}
+
 pub async fn caller_left() {
     if let Ok(mut left) = CALLER_LEFT.try_with(Clone::clone) {
         if left.wait_for(|gone| *gone).await.is_ok() {
@@ -950,6 +1001,11 @@ pub struct PlanStep {
     pub blocked_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_arg: Option<String>,
+    /// О чём предупредить: шаг выполнится, но касается закрытого файла —
+    /// `secret_file`, `secret_mask`, `secret_archive`, `secret_replace`
+    /// (`secrets::Notice`). Шаг с ним спрашивает и при «доверии на время».
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_code: Option<&'static str>,
     /// Разница, если шаг — правка файла. Строки «было/стало» человек читает
     /// глазами, а команду записи ему пришлось бы выполнять в уме.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -958,9 +1014,15 @@ pub struct PlanStep {
 
 impl PlanStep {
     fn plain(kind: StepKind, title: impl Into<String>) -> Self {
+        let title = title.into();
+        let notice_code = match kind {
+            StepKind::Blocked | StepKind::Skipped => None,
+            _ => secrets::notice(&title).map(secrets::Notice::code),
+        };
         Self {
             kind,
-            title: title.into(),
+            title,
+            notice_code,
             blocked_reason: None,
             blocked_code: None,
             blocked_arg: None,
@@ -971,6 +1033,14 @@ impl PlanStep {
     /// Шаг, меняющий что-то, без более точного вида.
     pub fn run(title: impl Into<String>) -> Self {
         Self::plain(StepKind::Run, title)
+    }
+
+    /// Тот же шаг с предупреждением, которого по одному тексту не видно.
+    pub fn with_notice(self, notice: secrets::Notice) -> Self {
+        Self {
+            notice_code: Some(notice.code()),
+            ..self
+        }
     }
 
     /// Правка файла с разницей.
@@ -984,6 +1054,13 @@ impl PlanStep {
     /// Выполнится ли шаг, если план подтвердят.
     pub fn will_run(&self) -> bool {
         !matches!(self.kind, StepKind::Blocked | StepKind::Skipped)
+    }
+}
+
+/// Строка файловой операции — шаг без более точного вида.
+impl From<String> for PlanStep {
+    fn from(title: String) -> Self {
+        Self::run(title)
     }
 }
 
@@ -1054,7 +1131,56 @@ pub struct PendingPlan {
     /// Места на этом компьютере, которых касается операция. Не уходит в окно.
     #[serde(skip)]
     pub local: Vec<LocalUse>,
+    /// У сервера включена очередь (#318): окно пишет, что план может встать в
+    /// очередь, и сколько он в ней проживёт. Ставит ядро, не агент.
+    pub queue: Option<QueueNote>,
+    /// Короткий текст для уведомления, который задал сам запрос («sudo restart:
+    /// nginx»). Только у плана службы: проверка конфигурации там идёт до вопроса,
+    /// последний шаг читает, меняет один — такой план считается простым. Не
+    /// уходит в окно.
+    #[serde(skip)]
+    pub short: Option<String>,
+    /// Вес в очереди сервера (#333). Ставит ядро по своим спискам; не названо —
+    /// тяжёлая. Не уходит в окно.
+    #[serde(skip)]
+    pub weight: weight::Weight,
+    /// Процесс агента (`Caller::peer`): для порядка в очереди. Не уходит в окно.
+    #[serde(skip)]
+    pub peer: Option<u32>,
 }
+
+/// Что окну сказать об очереди сервера. Текст собирает окно из этих чисел.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueNote {
+    /// Сколько задач план правда будет ждать: идущая и ждущие. Ноль — начнётся
+    /// сразу.
+    pub ahead: usize,
+    /// Сколько подтверждённый план ждёт в очереди, не дольше.
+    pub ttl_secs: u64,
+    /// План лёгкий: тяжёлых и порога нагрузки не ждёт (#333).
+    pub light: bool,
+    /// Идущая задача, рядом с которой пойдёт лёгкий план.
+    pub beside: Option<Beside>,
+}
+
+/// Идущая тяжёлая задача другой сессии агента, как её видит окно плана.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Beside {
+    pub job_id: String,
+    /// Замысел словами агента, очищен от невидимого.
+    pub intent: String,
+}
+
+/// Событие `agent://plan_queue`: у плана, ждущего ответа, изменилась очередь.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanQueueChange<'a> {
+    pub id: &'a str,
+    pub queue: &'a QueueNote,
+}
+
+pub const PLAN_QUEUE_EVENT: &str = "agent://plan_queue";
 
 /// Место на этом компьютере, которое читает или пишет операция агента.
 #[derive(Debug, Clone)]
@@ -1086,6 +1212,10 @@ impl PendingPlan {
             expires_at: 0,
             trustable: true,
             local: Vec::new(),
+            queue: None,
+            short: None,
+            weight: weight::Weight::default(),
+            peer: None,
         }
     }
 
@@ -1123,6 +1253,9 @@ pub enum PlanGoneReason {
     Rejected,
     /// Агент ушёл, не дождавшись: сессия закрыта, вызов оборван.
     Cancelled,
+    /// Человек подтвердил кнопкой в уведомлении (#319): карточку убрать, итог
+    /// придёт обычным событием результата.
+    Approved,
 }
 
 /// Событие `agent://plan_gone`: карточка плана больше не действует.
@@ -1179,9 +1312,13 @@ impl Drop for GoneGuard {
 }
 
 /// Решение человека.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlanVerdict {
+    /// Подтверждено. Рядом с какой идущей задачей — человек не видел (в
+    /// уведомлении её нет) или её не было.
     Approved,
+    /// Подтверждено в окне, где была названа идущая задача с этим номером.
+    ApprovedBeside(String),
     Rejected,
 }
 
@@ -1189,6 +1326,9 @@ pub enum PlanVerdict {
 #[derive(Clone, Default)]
 pub struct PlanQueue {
     pending: std::sync::Arc<Mutex<HashMap<String, Waiting>>>,
+    /// Программа закрывается: новых планов и ответов больше нет. Меняется и
+    /// читается под замком `pending`.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// План вместе с тем, кто ждёт по нему ответа.
@@ -1199,6 +1339,20 @@ pub struct PlanQueue {
 struct Waiting {
     plan: PendingPlan,
     responder: oneshot::Sender<PlanVerdict>,
+    /// Номера идущих задач, которые окно показывало у этого плана.
+    shown: Vec<String>,
+}
+
+impl Waiting {
+    /// Запомнить задачу, которую сейчас показывает окно.
+    fn note_shown(&mut self) {
+        let beside = self.plan.queue.as_ref().and_then(|q| q.beside.as_ref());
+        if let Some(id) = beside.map(|b| &b.job_id) {
+            if !self.shown.contains(id) {
+                self.shown.push(id.clone());
+            }
+        }
+    }
 }
 
 impl PlanQueue {
@@ -1209,14 +1363,53 @@ impl PlanQueue {
     /// Поставить план в очередь и получить ожидание ответа.
     pub async fn enqueue(&self, plan: PendingPlan) -> oneshot::Receiver<PlanVerdict> {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            plan.id.clone(),
-            Waiting {
-                plan,
-                responder: tx,
-            },
-        );
+        let mut pending = self.pending.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            // Отправитель пропадает здесь же: ждущий сразу узнаёт, что ответа не будет.
+            return rx;
+        }
+        let id = plan.id.clone();
+        let mut waiting = Waiting {
+            plan,
+            responder: tx,
+            shown: Vec::new(),
+        };
+        waiting.note_shown();
+        pending.insert(id, waiting);
         rx
+    }
+
+    /// Пересчитать, что окно говорит об очереди у планов этого сервера, и
+    /// отдать изменившееся в `send`. `again` — план, о котором сообщить в любом
+    /// случае: очередь могла измениться, пока его показывали.
+    ///
+    /// Всё под одним замком: последнее сообщение всегда о последнем состоянии.
+    pub async fn update_queue(
+        &self,
+        host_id: i64,
+        again: Option<&str>,
+        look: impl Fn(&PendingPlan) -> (usize, Option<Beside>),
+        send: impl Fn(&str, &QueueNote),
+    ) {
+        let mut pending = self.pending.lock().await;
+        for (id, waiting) in pending.iter_mut() {
+            if waiting.plan.host_id != host_id || waiting.plan.queue.is_none() {
+                continue;
+            }
+            let (ahead, beside) = look(&waiting.plan);
+            if let Some(note) = waiting.plan.queue.as_mut() {
+                let same = note.ahead == ahead && note.beside == beside;
+                if same && again != Some(id.as_str()) {
+                    continue;
+                }
+                note.ahead = ahead;
+                note.beside = beside;
+            }
+            waiting.note_shown();
+            if let Some(note) = &waiting.plan.queue {
+                send(id, note);
+            }
+        }
     }
 
     /// Что сейчас ждёт ответа — для окна подтверждения.
@@ -1231,16 +1424,35 @@ impl PlanQueue {
             .values()
             .map(|w| w.plan.clone())
             .collect();
-        plans.sort_by(|a, b| a.id.cmp(&b.id));
+        // По времени постановки (срок отсчитывается от неё), а не по случайному
+        // номеру: окно показывает первым того, кто ждёт дольше.
+        plans.sort_by(|a, b| a.expires_at.cmp(&b.expires_at).then_with(|| a.id.cmp(&b.id)));
         plans
     }
 
     /// Ответить на план. `false` — такого плана уже нет.
     pub async fn resolve(&self, id: &str, verdict: PlanVerdict) -> bool {
         match self.pending.lock().await.remove(id) {
-            Some(waiting) => waiting.responder.send(verdict).is_ok(),
+            Some(waiting) => {
+                let verdict = match verdict {
+                    // Номера, которого окно не показывало, человек видеть не мог.
+                    PlanVerdict::ApprovedBeside(job) if !waiting.shown.contains(&job) => {
+                        PlanVerdict::Approved
+                    }
+                    other => other,
+                };
+                waiting.responder.send(verdict).is_ok()
+            }
             None => false,
         }
+    }
+
+    /// Программа закрывается: убрать все планы без ответа и новых не принимать.
+    /// После этого подтвердить нельзя ничего.
+    pub async fn close(&self) {
+        let mut pending = self.pending.lock().await;
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        pending.clear();
     }
 
     /// Убрать план без ответа (агент ушёл). `true` — он ещё был в очереди.
@@ -1453,6 +1665,72 @@ mod plan_tests {
         assert_eq!(first.await.expect("ответ"), PlanVerdict::Rejected);
         assert_eq!(second.await.expect("ответ"), PlanVerdict::Rejected);
         assert_eq!(queue.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn after_closing_no_plan_can_be_approved() {
+        let queue = PlanQueue::new();
+        let waiting = queue.enqueue(plan("before")).await;
+        // Копия — та же очередь: подтверждение из уведомления идёт через свою.
+        let other = queue.clone();
+        queue.close().await;
+        assert!(!other.resolve("before", PlanVerdict::Approved).await);
+        assert!(waiting.await.is_err(), "ответа нет, а не «подтверждён»");
+
+        // И пришедший вдогонку не встаёт в очередь.
+        let late = other.enqueue(plan("after")).await;
+        assert_eq!(other.count().await, 0);
+        assert!(!other.resolve("after", PlanVerdict::Approved).await);
+        assert!(late.await.is_err());
+    }
+
+    fn note(job: Option<&str>) -> QueueNote {
+        QueueNote {
+            beside: job.map(|id| Beside {
+                job_id: id.into(),
+                intent: "сборка".into(),
+            }),
+            ..QueueNote::default()
+        }
+    }
+
+    /// Подтверждение засчитывает номер, только если окно его показывало.
+    #[tokio::test]
+    async fn only_a_task_the_window_named_counts_as_seen() {
+        for (answer, expected) in [
+            ("first", PlanVerdict::ApprovedBeside("first".into())),
+            ("second", PlanVerdict::ApprovedBeside("second".into())),
+            ("чужой", PlanVerdict::Approved),
+        ] {
+            let queue = PlanQueue::new();
+            let mut plan = PendingPlan::new(1, "db", "замысел", Vec::new());
+            plan.queue = Some(note(Some("first")));
+            let id = plan.id.clone();
+            let rx = queue.enqueue(plan).await;
+            // Идущая сменилась, пока окно открыто: оно узнаёт об этом один раз.
+            let sent = std::cell::RefCell::new(Vec::new());
+            for _ in 0..2 {
+                queue
+                    .update_queue(
+                        1,
+                        None,
+                        |_| (0, note(Some("second")).beside),
+                        |_, n| sent.borrow_mut().push(n.beside.clone().unwrap().job_id),
+                    )
+                    .await;
+            }
+            assert_eq!(*sent.borrow(), ["second"]);
+            assert_eq!(queue.list().await[0].queue.as_ref().unwrap().beside.as_ref().unwrap().job_id, "second");
+            assert!(queue.resolve(&id, PlanVerdict::ApprovedBeside(answer.into())).await);
+            assert_eq!(rx.await.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn an_unseen_process_number_is_unknown() {
+        assert_eq!(known_pid(Some(0)), None);
+        assert_eq!(known_pid(Some(7)), Some(7));
+        assert_eq!(known_pid(None), None);
     }
 
     #[tokio::test]

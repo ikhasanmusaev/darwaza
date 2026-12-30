@@ -104,6 +104,8 @@ pub struct Pipelined {
 
 impl Pipelined {
     /// Запустить работников по одному на источник. `size` — подсказка о длине.
+    /// В приложении всегда нужна докачка (`start_from`); эта форма — для тестов.
+    #[cfg(test)]
     pub fn start<S: BlockSource>(sources: Vec<S>, size: u64) -> Self {
         Self::start_from(sources, size, 0)
     }

@@ -18,8 +18,7 @@ function handlers(state: { opened: number; entries: unknown[] }) {
 
 async function openReports(page: import("@playwright/test").Page) {
   await page.addInitScript(() => localStorage.setItem("locale", "en"));
-  await page.goto("/settings");
-  await page.getByRole("button", { name: "Reports", exact: true }).click();
+  await page.goto("/logs");
 }
 
 test("журналы: путь, кнопка папки и действия помощника с отказами", async ({ page }) => {

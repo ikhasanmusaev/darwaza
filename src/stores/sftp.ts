@@ -1,4 +1,5 @@
 import { defineStore } from "pinia";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { computed, ref } from "vue";
 import { sftpApi, type SftpEntry } from "../api/sftp";
 import type { RemoveReport, TreeStat } from "../api/transfers";
@@ -19,18 +20,56 @@ function errMessage(e: unknown): string {
 interface PaneState {
   path: string;
   entries: SftpEntry[];
+  /** Записей, скрытых из-за недопустимых имён от сервера (см. `Pane.hidden` в files.ts). */
+  hidden: number;
   loading: boolean;
   error: string | null;
 }
 
 function emptyPane(): PaneState {
-  return { path: "", entries: [], loading: false, error: null };
+  return { path: "", entries: [], hidden: 0, loading: false, error: null };
 }
 
 export const useSftpStore = defineStore("sftp", () => {
   const panes = ref<Record<string, PaneState>>({});
   /** Открыта ли панель файлов. Одна на приложение: показывается для активной сессии. */
   const panelOpen = ref(false);
+
+  /**
+   * Панель идёт за папкой терминала (#133): по сессии, включает человек.
+   * Работает, только если оболочка шлёт OSC 7 (`lib/shellHints.ts`).
+   */
+  const following = ref<Record<string, boolean>>({});
+  /** Когда терминал сессии в последний раз сообщил папку (мс, `Date.now()`) и какую. */
+  const cwdSeen = ref<Record<string, { at: number; path: string }>>({});
+  /** Когда следование включили: от этого момента считается ожидание первого OSC 7. */
+  const followingSince = ref<Record<string, number>>({});
+  let unlistenCwd: UnlistenFn | null = null;
+
+  /** Подписаться на `session:cwd`; повторный вызов ничего не делает. */
+  async function initCwd(): Promise<void> {
+    if (unlistenCwd) return;
+    unlistenCwd = await listen<{ sessionId: string; path: string }>("session:cwd", (e) => {
+      const { sessionId, path } = e.payload;
+      cwdSeen.value[sessionId] = { at: Date.now(), path };
+      if (following.value[sessionId] && pane(sessionId).path !== path) {
+        void open(sessionId, path);
+      }
+    });
+  }
+
+  /** Включить или выключить следование за папкой терминала этой сессии. */
+  function setFollow(sessionId: string, on: boolean): void {
+    following.value[sessionId] = on;
+    if (on) {
+      followingSince.value[sessionId] = Date.now();
+      // Уже знаем папку терминала — идём сразу.
+      const seen = cwdSeen.value[sessionId];
+      if (seen && pane(sessionId).path !== seen.path) void open(sessionId, seen.path);
+    } else {
+      delete followingSince.value[sessionId];
+    }
+  }
 
   function togglePanel(): void {
     panelOpen.value = !panelOpen.value;
@@ -50,10 +89,13 @@ export const useSftpStore = defineStore("sftp", () => {
     p.error = null;
     try {
       const target = path ?? (await sftpApi.home(sessionId));
-      p.entries = await sftpApi.list(sessionId, target);
+      const listing = await sftpApi.listCounted(sessionId, target);
+      p.entries = listing.entries;
+      p.hidden = listing.hidden;
       p.path = target;
     } catch (e) {
       p.error = errMessage(e);
+      p.hidden = 0;
     } finally {
       p.loading = false;
     }
@@ -73,7 +115,9 @@ export const useSftpStore = defineStore("sftp", () => {
     if (entry.kind !== "symlink") return false;
     const p = pane(sessionId);
     try {
-      p.entries = await sftpApi.list(sessionId, entry.path);
+      const listing = await sftpApi.listCounted(sessionId, entry.path);
+      p.entries = listing.entries;
+      p.hidden = listing.hidden;
       p.path = entry.path;
       p.error = null;
       return true;
@@ -143,33 +187,23 @@ export const useSftpStore = defineStore("sftp", () => {
     await refresh(sessionId);
   }
 
-  async function download(
-    sessionId: string,
-    remotePath: string,
-    localPath: string,
-  ): Promise<number> {
-    return sftpApi.download(sessionId, remotePath, localPath);
-  }
-
-  async function upload(
-    sessionId: string,
-    localPath: string,
-    remotePath: string,
-  ): Promise<number> {
-    const bytes = await sftpApi.upload(sessionId, localPath, remotePath);
-    await refresh(sessionId);
-    return bytes;
-  }
-
   /** Забыть состояние вкладки — вызывается при закрытии сессии. */
   function forget(sessionId: string): void {
     delete panes.value[sessionId];
+    delete following.value[sessionId];
+    delete cwdSeen.value[sessionId];
+    delete followingSince.value[sessionId];
   }
 
   return {
     panes,
     panelOpen,
     togglePanel,
+    following,
+    cwdSeen,
+    followingSince,
+    initCwd,
+    setFollow,
     pane,
     open,
     enter,
@@ -182,8 +216,6 @@ export const useSftpStore = defineStore("sftp", () => {
     treeStat,
     removeTree,
     rename,
-    download,
-    upload,
     forget,
   };
 });

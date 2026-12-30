@@ -158,6 +158,31 @@ test.describe("S26 — аккаунт и синхронизация", () => {
     await confirm.click();
 
     await expect.poll(() => state.issued?.password).toBe("пароль");
+    expect(state.issued.totpCode).toBeNull();
+  });
+
+  test("при втором факторе ключ выпускается с кодом, пароль заново не набирают", async ({ page }) => {
+    const state: any = {};
+    const handlers = makeHandlers(state, { signedIn: true });
+    await mockTauriInvoke(page, {
+      ...handlers,
+      sync_recovery_issue: (args: any) => {
+        if (!args.totpCode) throw new Error("errors.masterTotpRequired");
+        return handlers.sync_recovery_issue(args);
+      },
+    });
+    await page.goto("/settings");
+
+    await page.getByTestId("sync-recovery-start").click();
+    await page.getByTestId("sync-recovery-password").fill("пароль");
+    await page.getByTestId("sync-recovery-confirm").click();
+    await expect(page.getByTestId("sync-error")).toBeVisible();
+    await expect(page.getByTestId("sync-recovery-password")).toHaveValue("пароль");
+
+    await page.getByTestId("sync-recovery-totp").fill("123456");
+    await page.getByTestId("sync-recovery-confirm").click();
+    await expect(page.getByTestId("recovery-key-value")).toContainText("AAAA");
+    expect(state.issued).toEqual({ password: "пароль", totpCode: "123456" });
   });
 
   test("выпущенный ключ показывают один раз и целиком", async ({ page }) => {

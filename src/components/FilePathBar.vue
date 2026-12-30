@@ -45,8 +45,8 @@ function submit() {
 </script>
 
 <template>
-  <div class="px-3 py-1.5 border-b border-edge-subtle" @click="startEdit">
-    <form v-if="editing" @submit.prevent="submit" @click.stop>
+  <div class="flex items-center gap-2 px-3 py-1.5 border-b border-edge-subtle" @click="startEdit">
+    <form v-if="editing" class="min-w-0 flex-1" @submit.prevent="submit" @click.stop>
       <input
         ref="inputEl"
         v-model="editValue"
@@ -56,7 +56,7 @@ function submit() {
         @keydown.esc.prevent="editing = false"
       />
     </form>
-    <nav v-else class="flex min-w-0 items-center overflow-x-auto font-mono text-[13px]" :aria-label="t('sftp.pathBreadcrumbs')" :title="path">
+    <nav v-else class="flex min-w-0 flex-1 items-center overflow-x-auto font-mono text-[13px]" :aria-label="t('sftp.pathBreadcrumbs')" :title="path">
       <template v-for="(crumb, index) in crumbs" :key="crumb.path">
         <span v-if="index > 0" class="px-1 text-on-surface-muted" aria-hidden="true">/</span>
         <button
@@ -71,5 +71,9 @@ function submit() {
         </button>
       </template>
     </nav>
+    <!-- Действия у пути (закладки): щелчок по ним не начинает правку пути. -->
+    <div v-if="$slots.default" class="shrink-0" @click.stop>
+      <slot />
+    </div>
   </div>
 </template>

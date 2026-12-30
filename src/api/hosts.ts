@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { BlockedCode } from "../stores/agent_plans";
 
 export interface Host {
   id: number;
@@ -22,7 +23,18 @@ export interface Host {
   agentNotes: string | null;
   keepAliveInterval: number;
   description: string | null;
+  /** Запись сеансов: как в общей настройке, всегда или никогда. */
+  recordMode: "inherit" | "always" | "never";
+  /** Последний успешный вход (терминал или файлы), ISO UTC. Только на этом устройстве. */
   lastConnectedAt: string | null;
+  /**
+   * ОС сервера, узнанная при подключении: ubuntu, debian, centos, rhel, rocky,
+   * almalinux, fedora, alpine, arch, opensuse, amzn, freebsd, openbsd, netbsd,
+   * macos, windows. Всё прочее и «не узнали» — `null`.
+   */
+  osId: string | null;
+  /** `null` — «Авто» (знак ОС или первая буква); иначе `gen:<seed>`. Только на этом устройстве. */
+  avatar: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -45,7 +57,18 @@ export interface HostInput {
   agentNotes?: string | null;
   keepAliveInterval?: number;
   description?: string | null;
+  /** Не пришло — прежнее остаётся. */
+  recordMode?: "inherit" | "always" | "never";
+  /** `gen:<seed>` (seed — `[a-z0-9]{6,12}`); пустая строка — вернуть «Авто»; не пришло — прежнее. */
+  avatar?: string | null;
   password?: string | null;
+}
+
+/** Событие `host://meta`: у хоста изменились сведения, которые не вводит человек. */
+export interface HostMetaPayload {
+  hostId: number;
+  lastConnectedAt: string | null;
+  osId: string | null;
 }
 
 /**
@@ -59,7 +82,25 @@ export interface HostReachability {
   state: Reachability;
 }
 
+/** Строка списка `sudo`, которую приложение не выполнит, даже если её сохранить. */
+export interface SudoLineProblem {
+  /** Номер строки в присланном массиве, с нуля. */
+  index: number;
+  blockedCode: BlockedCode;
+  blockedArg?: string;
+  /** По-русски — запасной текст для кода, которого экран не знает. */
+  blockedReason: string;
+}
+
 export const hostsApi = {
+  /**
+   * Какие строки списка `sudo` агенту не выполнить: проверяет та же функция,
+   * что отказывает при запуске. К серверу не обращается, ничего не сохраняет.
+   * Пустой ответ — предупреждать не о чем.
+   */
+  checkSudoList: (lines: string[]) =>
+    invoke<SudoLineProblem[]>("agent_sudo_list_check", { lines }),
+
   /**
    * Проверить доступность хостов, которые сейчас на виду. Проба включается
    * настройкой `hosts.probe = "1"` и по умолчанию выключена: пока она

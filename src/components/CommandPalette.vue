@@ -3,7 +3,8 @@ import { ref, computed, watch, nextTick } from "vue";
 import { useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent } from "radix-vue";
-import { Search, Server, Key, Zap, Terminal } from "lucide-vue-next";
+import { Search, Server, Key, Zap, Terminal, Compass } from "lucide-vue-next";
+import HostAvatar from "./HostAvatar.vue";
 import { useCommandPaletteStore } from "../stores/command-palette";
 import { useHostsStore } from "../stores/hosts";
 import { useIdentitiesStore } from "../stores/identities";
@@ -91,6 +92,8 @@ function sectionIcon(section: string) {
       return Terminal;
     case "actions":
       return Zap;
+    case "features":
+      return Compass;
     default:
       return Zap;
   }
@@ -106,6 +109,8 @@ function sectionLabel(section: string) {
       return t("palette.section.snippets");
     case "actions":
       return t("palette.section.actions");
+    case "features":
+      return t("palette.section.features");
     default:
       return section;
   }
@@ -113,8 +118,11 @@ function sectionLabel(section: string) {
 </script>
 
 <template>
+  <!-- Монтируется при открытии: палитра, открытая поверх окна с вопросом,
+       встаёт в body последней и рисуется над ним, а не под ним. -->
   <DialogRoot
-    :open="paletteStore.isOpen"
+    v-if="paletteStore.isOpen"
+    :open="true"
     @update:open="
       (v) => {
         if (!v) paletteStore.close();
@@ -122,7 +130,7 @@ function sectionLabel(section: string) {
     "
   >
     <DialogPortal>
-      <DialogOverlay class="fixed inset-0 bg-scrim z-40" @click="paletteStore.close" />
+      <DialogOverlay class="fixed inset-0 bg-scrim z-50" @click="paletteStore.close" />
       <DialogContent
         class="fixed z-50 top-[15%] left-1/2 dialog-center-x bg-surface-card border border-edge rounded-r12 shadow-e2 w-full max-w-2xl flex flex-col focus:outline-none"
         @keydown="onKeydown"
@@ -170,7 +178,8 @@ function sectionLabel(section: string) {
               "
               @click="activate(flatList.findIndex((i) => i.id === item.id))"
             >
-              <component :is="item.icon" :size="16" class="shrink-0 text-on-surface-muted" />
+              <HostAvatar v-if="item.host" :name="item.host.name" :avatar="item.host.avatar" :os-id="item.host.osId" :size="20" />
+              <component :is="item.icon" v-else :size="16" class="shrink-0 text-on-surface-muted" />
               <span class="min-w-0 break-words">{{ item.label }}</span>
               <span v-if="item.hint" class="ml-auto text-xs text-on-surface-muted truncate">
                 {{ item.hint }}

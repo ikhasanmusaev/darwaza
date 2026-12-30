@@ -4,7 +4,7 @@ name = "darwaza"
 # строки `cargo run` не знает, какую запускать, и падает — а `tauri dev`
 # зовёт именно его.
 default-run = "darwaza"
-version = "0.2.0"
+version = "0.3.0"
 description = "Darwaza — local-first SSH client"
 license = "GPL-3.0-or-later"
 authors = ["Ikhasan Musaev <contact@darwaza.uz>"]
@@ -36,7 +36,23 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "migr
 chrono = { version = "0.4", features = ["serde"] }
 
 # SSH and PTY
-russh = "0.52"
+# `ring`, а не `aws-lc-rs` по умолчанию: ring уже есть в графе (через rustls), а
+# второй тянет сборку на C и NASM под Windows. Остальное — набор по умолчанию без
+# ключей ML-DSA и гибридов на кривых NIST: их пока не предлагаем.
+russh = { version = "0.67.1", default-features = false, features = [
+  "ring",
+  "flate2",
+  "cipher-aes-cbc",
+  "cipher-aes-ctr",
+  "cipher-aes-gcm",
+  "kex-dh",
+  "kex-ecdh",
+  "kex-mlkem",
+  "key-ecdsa",
+  "key-rsa",
+  "key-encryption",
+  "hash-sha1",
+] }
 portable-pty = "0.9"
 
 # System keyring
@@ -74,6 +90,9 @@ getrandom = "0.4.3"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
+# Подпись ленты уязвимостей (feed/). Та же версия, что в графе через russh:
+# поднимать вместе с ним, иначе в сборке окажутся две.
+ed25519-dalek = "3"
 # Нормализация пароля по RFC 8265. Была в dev-зависимостях, пока
 # спецификация жила только в тесте.
 unicode-normalization = "0.1.25"

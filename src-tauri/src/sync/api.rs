@@ -20,6 +20,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// из `details`.
 pub const MAX_BLOB_BYTES: usize = 64 * 1024;
 
+/// Предел тела ответа: страница в 500 записей по предельному блобу с запасом.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Как клиент называет себя серверу.
 ///
 /// Список **закрытый и в нижнем регистре**: `"Linux"` с большой буквы даёт
@@ -70,6 +73,14 @@ pub fn table_kind(wire: &str) -> Option<&'static str> {
         // они про устройство, а не про аккаунт.
         _ => return None,
     })
+}
+
+/// Кусок чужого ответа для журнала: до 200 знаков, без управляющих символов.
+fn brief(text: &str) -> String {
+    text.chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -144,9 +155,18 @@ pub struct Conflict {
     pub server: WireRecord,
 }
 
+/// Запись, которой сервер не знает, хотя мы правим её версию выше первой
+/// (он убрал надгробие за давностью). Старые серверы поля не присылают.
+#[derive(Debug, Deserialize)]
+pub struct Unknown {
+    pub id: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushResult {
+    #[serde(default)]
+    pub unknown: Vec<Unknown>,
     pub cursor: i64,
     #[serde(default)]
     pub accepted: Vec<Accepted>,
@@ -250,9 +270,11 @@ impl ApiError {
             "EMAIL_NOT_VERIFIED" => "errors.syncEmailNotVerified",
             "INVALID_CREDENTIALS" => "errors.syncWrongCredentials",
             "TOTP_REQUIRED" => "errors.masterTotpRequired",
-            "TOTP_INVALID" => "errors.masterTotpWrong",
+            // Уже потраченный код для человека то же, что устаревший: нужен свежий.
+            "TOTP_INVALID" | "TOTP_ALREADY_USED" => "errors.masterTotpWrong",
             "TOKEN_REUSED" => "errors.syncSignedOut",
             "RATE_LIMITED" => "errors.syncRateLimited",
+            "CLIENT_TOO_OLD" => "errors.syncClientTooOld",
             _ => "errors.syncFailed",
         }
     }
@@ -281,10 +303,56 @@ pub struct ApiClient {
     http: reqwest::Client,
 }
 
+/// Кто и какой версии спрашивает (ревью 2026-11-17, S2 этап 2, #276).
+///
+/// Сервер по нему отказывает в синхронизации слишком старым клиентам
+/// (`426 CLIENT_TOO_OLD`): версии без формата записей v2 не понимают его и
+/// затирали бы такие записи своими. Клиенты без заголовка — именно такие.
+pub const CLIENT_HEADER: &str = "x-darwaza-client";
+pub const CLIENT_ID: &str = concat!("desktop/", env!("CARGO_PKG_VERSION"));
+
+/// Можно ли ходить на этот адрес (ревью 2026-11-17, N1).
+///
+/// Только `https`. По открытому `http` уходят `authHash` (им входят, то есть
+/// это пароль), токены и ключ восстановления — контракт так и говорит:
+/// «Только HTTPS». Исключение — свой компьютер (`localhost`, `127.0.0.1`,
+/// `::1`): разработка и живые тесты поднимают сервер там, и по сети это не идёт.
+pub fn endpoint_allowed(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || bare
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
 impl ApiClient {
     pub fn new(base_url: &str) -> Result<Self> {
+        if !endpoint_allowed(base_url) {
+            anyhow::bail!("адрес сервера синхронизации не https: {base_url}");
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            CLIENT_HEADER,
+            reqwest::header::HeaderValue::from_static(CLIENT_ID),
+        );
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .default_headers(headers)
+            // Перенаправлений API не делает. Следовать им значило бы отдать
+            // токен туда, куда укажет ответ, — в том числе на `http://`.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("создание HTTP-клиента")?;
         Ok(Self {
@@ -300,7 +368,16 @@ impl ApiClient {
     /// Разобрать ответ: успех в `T`, отказ — в `ApiError` с кодом.
     async fn parse<T: for<'de> Deserialize<'de>>(response: reqwest::Response) -> Result<T> {
         let status = response.status();
-        let text = response.text().await.context("чтение ответа")?;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("чтение ответа")? {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                anyhow::bail!("ответ сервера больше допустимого");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // Негодные байты заменяются: код состояния важнее вежливости к кодировке.
+        let text = String::from_utf8_lossy(&body).into_owned();
 
         if status.is_success() {
             // 204 без тела — законный ответ там, где `T` это `()`.
@@ -308,7 +385,7 @@ impl ApiClient {
                 return serde_json::from_str("null").context("пустой ответ не подходит");
             }
             return serde_json::from_str(&text)
-                .with_context(|| format!("ответ не разбирается: {text}"));
+                .with_context(|| format!("ответ не разбирается ({} байт)", text.len()));
         }
 
         // Конверт ошибки известен; если он не разобрался, отдаём хотя бы код
@@ -317,14 +394,14 @@ impl ApiClient {
         let err = match parsed {
             Ok(envelope) => ApiError {
                 status: status.as_u16(),
-                code: envelope.error.code,
-                message: envelope.error.message,
+                code: brief(&envelope.error.code),
+                message: brief(&envelope.error.message),
                 details: envelope.error.details,
             },
             Err(_) => ApiError {
                 status: status.as_u16(),
                 code: "UNKNOWN".to_string(),
-                message: format!("сервер ответил {status}: {text}"),
+                message: format!("сервер ответил {status}: {}", brief(&text)),
                 details: None,
             },
         };
@@ -427,16 +504,22 @@ impl ApiClient {
         auth_hash: &str,
         new_recovery_auth_hash: &str,
         new_protected_symmetric_key_rk: &str,
+        totp_code: Option<&str>,
     ) -> Result<()> {
+        let mut body = serde_json::json!({
+            "authHash": auth_hash,
+            "newRecoveryAuthHash": new_recovery_auth_hash,
+            "newProtectedSymmetricKeyRk": new_protected_symmetric_key_rk,
+        });
+        // Как при входе: нет кода — нет и поля.
+        if let Some(code) = totp_code {
+            body["totpCode"] = serde_json::Value::String(code.to_string());
+        }
         let res = self
             .http
             .post(self.url("/auth/recovery/reissue"))
             .bearer_auth(access)
-            .json(&serde_json::json!({
-                "authHash": auth_hash,
-                "newRecoveryAuthHash": new_recovery_auth_hash,
-                "newProtectedSymmetricKeyRk": new_protected_symmetric_key_rk,
-            }))
+            .json(&body)
             .send()
             .await
             .context("перевыпуск ключа восстановления")?;
@@ -558,7 +641,33 @@ impl ApiClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_foreign_answer_is_cut_and_stripped_for_the_log() {
+        let text = format!("ошибка\n\u{1b}[31m{}", "я".repeat(500));
+        let brief = brief(&text);
+        assert_eq!(brief.chars().count(), 200);
+        assert!(!brief.chars().any(char::is_control));
+    }
+
     use super::*;
+
+    /// По открытому `http` уходят authHash и токены (ревью 2026-11-17, N1).
+    /// Раньше годился любой `http://`; теперь — только свой компьютер.
+    #[test]
+    fn only_https_or_this_computer_is_an_acceptable_endpoint() {
+        assert!(endpoint_allowed("https://api.darwaza.uz/api/v1"));
+        assert!(endpoint_allowed("http://127.0.0.1:3000/api/v1"));
+        assert!(endpoint_allowed("http://localhost:3000"));
+        assert!(endpoint_allowed("http://[::1]:3000"));
+
+        assert!(!endpoint_allowed("http://api.darwaza.uz/api/v1"));
+        assert!(!endpoint_allowed("http://192.168.1.10:3000"));
+        assert!(!endpoint_allowed("http://localhost.evil.example"));
+        assert!(!endpoint_allowed("ftp://api.darwaza.uz"));
+        assert!(!endpoint_allowed("https://"));
+        assert!(!endpoint_allowed("не адрес"));
+        assert!(ApiClient::new("http://api.darwaza.uz").is_err());
+    }
 
     #[test]
     fn platform_is_lowercase_and_from_the_closed_list() {
@@ -643,6 +752,21 @@ mod tests {
         // Даже у обычной записи поле присутствует — пустой строки здесь
         // больше нет: сервер всё равно приводил её к null, только молча.
         assert!(text.contains("\"nonce\":null"), "получено: {text}");
+    }
+
+    /// Сервер узнаёт версию клиента, а отказ «слишком старый» превращается
+    /// в понятную просьбу обновиться, а не в «синхронизация не удалась».
+    #[test]
+    fn the_client_names_its_version_and_too_old_asks_to_update() {
+        assert_eq!(CLIENT_ID, format!("desktop/{}", env!("CARGO_PKG_VERSION")));
+        assert!(reqwest::header::HeaderValue::from_str(CLIENT_ID).is_ok());
+        let too_old = ApiError {
+            status: 426,
+            code: "CLIENT_TOO_OLD".into(),
+            message: "…".into(),
+            details: None,
+        };
+        assert_eq!(too_old.ui_code(), "errors.syncClientTooOld");
     }
 
     #[test]

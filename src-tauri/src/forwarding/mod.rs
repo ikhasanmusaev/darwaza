@@ -132,15 +132,23 @@ impl ForwardManager {
         session_id: Uuid,
         connected_port: u32,
         channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
     ) -> Result<(), String> {
+        // Канал подтверждаем, когда есть куда его тянуть. Правила нет — отказ:
+        // брошенный `reply` отказывает сам.
         let (host, port) = self
             .remote_target(session_id, connected_port)
             .await
             .ok_or_else(|| format!("нет правила для удалённого порта {connected_port}"))?;
 
-        let mut local = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("не удалось подключиться к {host}:{port}: {e}"))?;
+        let mut local = match TcpStream::connect((host.as_str(), port)).await {
+            Ok(local) => local,
+            Err(e) => {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                return Err(format!("не удалось подключиться к {host}:{port}: {e}"));
+            }
+        };
+        reply.accept().await;
         let mut stream = channel.into_stream();
         tokio::io::copy_bidirectional(&mut local, &mut stream)
             .await

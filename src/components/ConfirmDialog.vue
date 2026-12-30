@@ -8,6 +8,7 @@ import {
   AlertDialogTitle,
   AlertDialogDescription,
 } from "radix-vue";
+import { useFreshLock } from "../lib/freshLock";
 
 const props = defineProps<{
   open: boolean;
@@ -18,6 +19,11 @@ const props = defineProps<{
   variant?: "danger" | "default";
   /** Подтвердить пока нельзя: например, ещё не посчитано, что удалится. */
   confirmDisabled?: boolean;
+  /**
+   * Замок от случайного щелчка: второй щелчок двойного, которым окно открыли, его
+   * не подтвердит (`useFreshLock`). Не задан — окно работает как прежде.
+   */
+  freshLock?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -27,6 +33,8 @@ const emit = defineEmits<{
 }>();
 
 const cancelButton = ref<HTMLButtonElement | null>(null);
+const lock = useFreshLock(() => (props.freshLock && props.open ? "open" : undefined));
+const locked = lock.locked;
 watch(
   () => props.open,
   async (open) => {
@@ -48,8 +56,10 @@ watch(
  *
  * Esc и клик по оверлею по-прежнему обрабатывает Root через `update:open`.
  */
-function onConfirm() {
+function onConfirm(event: MouseEvent) {
   if (props.confirmDisabled) return;
+  // Единственный рубеж замка: кнопку серой не делаем.
+  if (props.freshLock && !lock.allows(event)) return;
   emit("confirm");
   emit("update:open", false);
 }
@@ -94,6 +104,7 @@ function onCancel() {
             type="button"
             class="px-3 py-1.5 text-sm rounded-r8 border bg-transparent disabled:opacity-40 disabled:pointer-events-none"
             :disabled="confirmDisabled"
+            :aria-disabled="freshLock ? locked : undefined"
             :class="
               variant === 'danger'
                 ? 'border-danger/40 text-danger-text hover:bg-danger-soft'

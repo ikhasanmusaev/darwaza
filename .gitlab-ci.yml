@@ -97,6 +97,8 @@ versions:
     - ./scripts/check-versions.sh ${CI_COMMIT_TAG:-}
     # Сборка описания релиза из трёх языков не должна молча терять язык.
     - ./scripts/test-release-notes.sh
+    # Список чужих лицензий обязан отвечать зависимостям, которые выпускаем.
+    - ./scripts/third-party-licenses.py --check
 
 test:desktop:
   extends: .linux-toolchain
@@ -106,6 +108,27 @@ test:desktop:
     # vue-tsc внутри build: типы проверяются ровно тем, чем собирается.
     - pnpm build
     - cd src-tauri && cargo test --locked --workspace
+
+# Известные уязвимости в зависимостях (база RustSec). Пока только показывает:
+# решение, блокировать ли выпуск, — после первого результата. Исключения —
+# только поимённо, ключом `--ignore RUSTSEC-…`, и с причиной рядом:
+#   RUSTSEC-2023-0071 — rsa 0.9.10 записан в Cargo.lock из-за драйвера MySQL в
+#   sqlx, которого мы не включаем; в сборку он не входит (`cargo tree -i
+#   rsa@0.9.10` пуст). Рабочий rsa — 0.10, в нём ошибка закрыта. Если 0.9
+#   появится в дереве сборки, исключение убрать.
+audit:deps:
+  stage: checks
+  image: rust:1.95-bookworm
+  allow_failure: true
+  variables:
+    CARGO_AUDIT_VERSION: "0.22.2"
+  cache:
+    key: cargo-audit-$CARGO_AUDIT_VERSION
+    paths:
+      - .cargo-audit
+  script:
+    - test -x .cargo-audit/bin/cargo-audit || cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked --root .cargo-audit
+    - .cargo-audit/bin/cargo-audit audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2023-0071
 
 # ------------------------------------------------------------------ сборка
 
@@ -197,14 +220,17 @@ build:windows:
   needs: [versions, test:desktop]
   rules:
     - if: $CI_COMMIT_TAG
-  # Задание не должно валить выпуск: Linux — целевая система, Windows пока нет.
-  allow_failure: true
+  # Windows обязателен: без него assemble и publish:github выпустили бы версию
+  # без установщиков Windows. На 0.3.0-rc1 rustc вышел с кодом 1 без текста
+  # ошибки, а на rc2 те же настройки прошли, поэтому при сбое пробуем ещё раз.
+  allow_failure: false
+  retry: 2
   timeout: 1h 30m
   tags:
     - saas-windows-medium-amd64
   variables:
     # MSVC, а не GNU: WebView2 и подписывание работают только с ним.
-    RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    RUSTUP_TOOLCHAIN: 1.101.0-x86_64-pc-windows-msvc
     # Явные каталоги Rust. Через chocolatey (rustup.install) rustup ложился
     # неизвестно куда: в профиль другого пользователя, и `rustup` не находился
     # даже после дописывания $USERPROFILE\.cargo\bin в PATH (rc1, 2026-11-05).
@@ -241,7 +267,13 @@ build:windows:
         Write-Host "ВНИМАНИЕ: TAURI_SIGNING_PRIVATE_KEY не задан — собираю без артефактов обновления."
         pnpm tauri build --config src-tauri/tauri.no-updater.conf.json
       }
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      $code = $LASTEXITCODE
+      if ($code -ne 0) {
+        # rustc умеет выходить без объяснений: место и память покажут причину.
+        Get-PSDrive C | Format-List Used, Free
+        Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize, FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory
+        exit $code
+      }
   artifacts:
     name: "darwaza-windows-$CI_COMMIT_TAG"
     paths:
@@ -264,7 +296,7 @@ assemble:release:
   needs:
     - job: build:linux
       artifacts: true
-    # Windows-раннер платный и может быть выключен; тогда выпуск выходит без
+    # Если задания нет в пайплайне (раннер выключили), выпуск выходит без
     # Windows, но об этом сказано громко (см. скрипт).
     - job: build:windows
       artifacts: true

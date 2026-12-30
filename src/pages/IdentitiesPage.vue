@@ -6,10 +6,11 @@ import { Plus, Key, Pencil, Trash2, Loader2, FileKey, Fingerprint } from "lucide
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import PageHeader, { type PageFilter } from "../components/PageHeader.vue";
 import { useIdentitiesStore } from "../stores/identities";
-import { identitiesApi, type Identity } from "../api/identities";
+import { identitiesApi, type Identity, type IdentityListItem, type RemoveUnusedResult } from "../api/identities";
 import { errorText } from "../lib/errors";
+import { parseTimestamp } from "../lib/relativeTime";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const router = useRouter();
 const store = useIdentitiesStore();
 
@@ -85,6 +86,63 @@ async function onConfirmDelete() {
 function onCancelDelete() {
   identityToDelete.value = null;
 }
+
+/**
+ * Очистка неиспользуемых паролей, которые завела форма хоста. Сами ничего не
+ * удаляем: человек видит перечень и подтверждает. В ядро уходят ровно те
+ * записи, что были в окне; каждую оно перепроверяет само.
+ */
+const cleanupList = ref<IdentityListItem[] | null>(null);
+const cleanupBusy = ref(false);
+const cleanupError = ref<string | null>(null);
+const cleanupResult = ref<{
+  removed: number;
+  skipped: { label: string; reason: string }[];
+  secretsLeft: string[];
+  /** Сколько записей ядро не успело рассмотреть из-за сбоя. */
+  untouched: number;
+} | null>(null);
+
+function openCleanup() {
+  cleanupError.value = null;
+  cleanupResult.value = null;
+  // Снимок на момент открытия: список за окном может измениться.
+  cleanupList.value = [...store.cleanable];
+}
+
+/** Названия у лишних записей почти одинаковые — различает их дата создания. */
+function createdText(item: IdentityListItem): string | null {
+  const at = parseTimestamp(item.createdAt);
+  return at === null ? null : new Date(at).toLocaleString(locale.value);
+}
+
+const KNOWN_REASONS = ["notFound", "notPassword", "notFromHostForm", "inUse"];
+
+async function onConfirmCleanup() {
+  const list = cleanupList.value;
+  cleanupList.value = null;
+  if (!list || list.length === 0 || cleanupBusy.value) return;
+  const label = (id: number) => list.find((item) => item.id === id)?.label ?? `#${id}`;
+  cleanupBusy.value = true;
+  try {
+    const result: RemoveUnusedResult = await store.removeUnusedPasswords(list.map((item) => item.id));
+    cleanupResult.value = {
+      removed: result.removed.length,
+      skipped: result.skipped.map((item) => ({
+        label: label(item.id),
+        reason: KNOWN_REASONS.includes(item.reason) ? item.reason : "other",
+      })),
+      secretsLeft: result.secretsLeft.map(label),
+      untouched: list.length - result.removed.length - result.skipped.length,
+    };
+    // Сбой посреди списка: сделанное выше остаётся сделанным, остальное не тронуто.
+    if (result.error) cleanupError.value = errorText(result.error);
+  } catch (e) {
+    cleanupError.value = errorText(e);
+  } finally {
+    cleanupBusy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -106,6 +164,68 @@ function onCancelDelete() {
         {{ t("identities.add") }}
       </RouterLink>
     </PageHeader>
+
+    <!-- Лишние пароли от формы хоста: предлагаем удалить, сами не удаляем. -->
+    <div
+      v-if="store.cleanable.length > 0"
+      class="mb-4 flex flex-wrap items-center gap-3 rounded-r8 border border-edge bg-surface-alt px-3 py-2"
+      data-testid="identities-cleanup-bar"
+    >
+      <p class="min-w-0 flex-1 text-xs text-on-surface-muted">{{ t("identities.cleanupHint") }}</p>
+      <button
+        type="button"
+        data-testid="identities-cleanup"
+        class="inline-flex items-center gap-1.5 rounded-r8 border border-danger/50 px-3 py-1.5 text-sm text-danger-text hover:bg-danger-soft disabled:opacity-40"
+        :disabled="cleanupBusy"
+        @click="openCleanup"
+      >
+        <Trash2 :size="15" />
+        {{ t("identities.cleanup", { count: store.cleanable.length }) }}
+      </button>
+    </div>
+
+    <div
+      v-if="cleanupError"
+      role="alert"
+      data-testid="identities-cleanup-error"
+      class="mb-4 rounded-r8 border border-danger/40 bg-danger-soft px-3 py-2 text-sm text-danger-text"
+    >
+      {{ cleanupError }}
+    </div>
+
+    <div
+      v-if="cleanupResult"
+      role="status"
+      data-testid="identities-cleanup-result"
+      class="mb-4 rounded-r8 border border-edge bg-surface-card px-3 py-2 text-sm text-on-surface"
+    >
+      <p>{{ t("identities.cleanupDone", { count: cleanupResult.removed }) }}</p>
+      <p v-if="cleanupError && cleanupResult.untouched > 0" class="mt-1 text-warning-text" data-testid="identities-cleanup-untouched">
+        {{ t("identities.cleanupUntouched", { count: cleanupResult.untouched }) }}
+      </p>
+      <div v-if="cleanupResult.skipped.length > 0" class="mt-2" data-testid="identities-cleanup-skipped">
+        <p class="text-warning-text">{{ t("identities.cleanupSkipped", { count: cleanupResult.skipped.length }) }}</p>
+        <ul class="mt-1 list-disc pl-5 text-xs text-on-surface-muted">
+          <li v-for="(item, index) in cleanupResult.skipped" :key="index">
+            <span class="text-on-surface">{{ item.label }}</span> — {{ t(`identities.cleanupReason.${item.reason}`) }}
+          </li>
+        </ul>
+      </div>
+      <div v-if="cleanupResult.secretsLeft.length > 0" class="mt-2" data-testid="identities-cleanup-secrets-left">
+        <p class="text-warning-text">{{ t("identities.cleanupSecretsLeft", { count: cleanupResult.secretsLeft.length }) }}</p>
+        <ul class="mt-1 list-disc pl-5 text-xs text-on-surface">
+          <li v-for="(name, index) in cleanupResult.secretsLeft" :key="index">{{ name }}</li>
+        </ul>
+      </div>
+      <button
+        type="button"
+        data-testid="identities-cleanup-result-ok"
+        class="mt-2 rounded-r6 border border-edge px-2.5 py-1 text-xs hover:bg-surface-alt"
+        @click="cleanupResult = null"
+      >
+        {{ t("planResult.dismiss") }}
+      </button>
+    </div>
 
     <div
       v-if="store.loading"
@@ -152,6 +272,7 @@ function onCancelDelete() {
           <tr
             v-for="identity in filteredIdentities"
             :key="identity.id"
+            data-testid="identity-row"
             class="h-16 border-b border-edge-subtle hover:bg-surface-alt"
           >
             <td class="px-3 py-3">
@@ -162,8 +283,16 @@ function onCancelDelete() {
                   <component :is="kindIcon(identity.kind)" :size="17" />
                 </span>
                 <div class="min-w-0">
-                  <div class="text-body font-semibold text-on-surface break-words">
-                    {{ identity.label }}
+                  <div class="flex flex-wrap items-center gap-2 text-body font-semibold text-on-surface break-words">
+                    <span data-testid="identity-label">{{ identity.label }}</span>
+                    <!-- Ни один хост на запись не ссылается — по признаку ядра. -->
+                    <span
+                      v-if="identity.unused"
+                      data-testid="identity-unused"
+                      class="inline-flex rounded-full border border-edge px-2 py-0.5 text-[11px] font-normal text-on-surface-muted"
+                    >
+                      {{ t("identities.unused") }}
+                    </span>
                   </div>
                   <div class="text-xs text-on-surface-muted break-words">
                     <span v-if="identity.keyPath" class="font-mono">{{ identity.keyPath }}</span>
@@ -238,5 +367,36 @@ function onCancelDelete() {
       @confirm="onConfirmDelete"
       @cancel="onCancelDelete"
     />
+
+    <ConfirmDialog
+      :open="cleanupList !== null"
+      :title="t('identities.cleanupTitle', { count: cleanupList?.length ?? 0 })"
+      :description="t('identities.cleanupIntro')"
+      :confirm-label="t('identities.cleanupConfirm', { count: cleanupList?.length ?? 0 })"
+      :cancel-label="t('form.cancel')"
+      variant="danger"
+      @update:open="
+        (v) => {
+          if (!v) cleanupList = null;
+        }
+      "
+      @confirm="onConfirmCleanup"
+      @cancel="cleanupList = null"
+    >
+      <div data-testid="identities-cleanup-details">
+        <!-- Что удалится — поимённо: число без перечня подтверждать нельзя. -->
+        <ul class="max-h-48 list-disc space-y-0.5 overflow-auto pl-5 text-on-surface" data-testid="identities-cleanup-list">
+          <li v-for="item in cleanupList ?? []" :key="item.id" class="break-all" data-testid="identities-cleanup-item">
+            {{ item.label }}
+            <span v-if="createdText(item)" class="text-xs text-on-surface-muted" data-testid="identities-cleanup-created">
+              · {{ t("identities.cleanupCreated", { date: createdText(item) }) }}
+            </span>
+          </li>
+        </ul>
+        <p class="mt-3 text-xs text-warning-text">{{ t("identities.cleanupForever") }}</p>
+        <p class="mt-1 text-xs text-warning-text">{{ t("identities.cleanupSync") }}</p>
+        <p class="mt-2 text-xs">{{ t("identities.cleanupKept") }}</p>
+      </div>
+    </ConfirmDialog>
   </div>
 </template>

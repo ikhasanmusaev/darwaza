@@ -10,10 +10,12 @@
 //! на каждом куске.
 
 pub mod resume;
+pub mod search;
 pub mod tree;
+pub mod upload_resume;
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -62,12 +64,34 @@ pub struct TransferProgress {
 
 struct TransferHandle {
     cancel: Arc<AtomicBool>,
+    /// Сколько передано и всего. `None` — это не передача, а другая долгая
+    /// операция с отменой (удаление папки).
+    progress: Option<(u64, Option<u64>)>,
 }
 
 /// Реестр активных передач.
 #[derive(Clone, Default)]
 pub struct TransferManager {
     active: Arc<Mutex<HashMap<Uuid, TransferHandle>>>,
+    /// Имена, занятые идущими передачами: итоговый файл появляется только в
+    /// конце, и на диске или сервере до тех пор не видно, что имя уже выбрано.
+    names: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+/// Имя, занятое передачей. Освобождается само, чем бы она ни кончилась.
+#[derive(Debug)]
+pub struct NameClaim {
+    names: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for NameClaim {
+    fn drop(&mut self) {
+        self.names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 impl TransferManager {
@@ -77,14 +101,59 @@ impl TransferManager {
 
     /// Зарегистрировать передачу, получив флаг отмены для её задачи.
     pub async fn register(&self, id: Uuid) -> Arc<AtomicBool> {
+        self.insert(id, Some((0, None))).await
+    }
+
+    /// Занять имя за передачей. `None` — оно уже за другой идущей передачей.
+    pub fn claim(&self, key: String) -> Option<NameClaim> {
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.insert(key.clone()).then(|| NameClaim {
+            names: self.names.clone(),
+            key,
+        })
+    }
+
+    /// Долгая операция с той же отменой, но не передача: удаление папки.
+    pub async fn register_other(&self, id: Uuid) -> Arc<AtomicBool> {
+        self.insert(id, None).await
+    }
+
+    async fn insert(&self, id: Uuid, progress: Option<(u64, Option<u64>)>) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.active.lock().await.insert(
             id,
             TransferHandle {
                 cancel: cancel.clone(),
+                progress,
             },
         );
         cancel
+    }
+
+    /// Запомнить, докуда дошла передача. Реестр занят — пропускаем: следующее
+    /// событие через доли секунды.
+    pub fn note_progress(&self, id: Uuid, transferred: u64, total: Option<u64>) {
+        if let Ok(mut active) = self.active.try_lock() {
+            if let Some(p) = active.get_mut(&id).and_then(|h| h.progress.as_mut()) {
+                *p = (transferred, total);
+            }
+        }
+    }
+
+    /// Сколько передач идёт и общий процент. Процента нет, если размер хотя бы
+    /// одной неизвестен.
+    pub async fn running(&self) -> (usize, Option<u8>) {
+        let active = self.active.lock().await;
+        let all: Vec<_> = active.values().filter_map(|h| h.progress).collect();
+        // Размер называет сервер: сумма не должна переполниться от выдуманного.
+        let total = all
+            .iter()
+            .try_fold(0u64, |sum, (_, total)| total.map(|t| sum.saturating_add(t)));
+        let done = all.iter().fold(0u64, |sum, (done, _)| sum.saturating_add(*done));
+        let percent = total
+            .filter(|t| *t > 0)
+            .map(|t| (u128::from(done) * 100 / u128::from(t)).min(100) as u8);
+        (all.len(), percent)
     }
 
     pub async fn finish(&self, id: Uuid) {
@@ -123,6 +192,38 @@ pub fn should_emit(elapsed_ms: u128, finished: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn running_counts_transfers_only_and_sums_their_progress() {
+        let manager = TransferManager::new();
+        assert_eq!(manager.running().await, (0, None));
+
+        let (a, b, removal) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        manager.register(a).await;
+        manager.register(b).await;
+        // Удаление папки — не передача.
+        manager.register_other(removal).await;
+        manager.note_progress(removal, 5, Some(10));
+        manager.note_progress(a, 50, Some(100));
+        // Размер второй неизвестен: процент был бы выдумкой.
+        assert_eq!(manager.running().await, (2, None));
+
+        manager.note_progress(b, 25, Some(200));
+        assert_eq!(manager.running().await, (2, Some(25)));
+
+        manager.finish(a).await;
+        assert_eq!(manager.running().await, (1, Some(12)));
+    }
+
+    #[test]
+    fn a_claimed_name_is_free_again_once_the_transfer_is_over() {
+        let manager = TransferManager::new();
+        let first = manager.claim("a".into()).expect("имя свободно");
+        assert!(manager.clone().claim("a".into()).is_none(), "занято у всех копий реестра");
+        assert!(manager.claim("b".into()).is_some());
+        drop(first);
+        assert!(manager.claim("a".into()).is_some());
+    }
 
     #[tokio::test]
     async fn cancel_sets_the_flag_for_a_running_transfer() {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import { useI18n } from "vue-i18n";
+import { useRouter } from "vue-router";
 import {
   Plus,
   Server,
@@ -11,9 +12,9 @@ import {
   Folder,
   Loader2,
   Download,
-  Clock,
   MoreHorizontal,
   ShieldCheck,
+  SlidersHorizontal,
 } from "lucide-vue-next";
 import {
   DropdownMenuRoot,
@@ -21,23 +22,56 @@ import {
   DropdownMenuPortal,
   DropdownMenuContent,
   DropdownMenuItem,
+  TooltipContent,
+  TooltipPortal,
+  TooltipProvider,
+  TooltipRoot,
+  TooltipTrigger,
 } from "radix-vue";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import { openTrustDialog } from "../lib/agentTrustUi";
 import SshImportModal from "../components/SshImportModal.vue";
 import GroupManageModal from "../components/GroupManageModal.vue";
 import HostFormPanel from "../components/HostFormPanel.vue";
-import ConnectionLogsPanel from "../components/ConnectionLogsPanel.vue";
+import CiStatusIcon from "../components/CiStatusIcon.vue";
+import { useCiStore } from "../stores/ci";
 import { useHostsStore } from "../stores/hosts";
 import { useIdentitiesStore } from "../stores/identities";
 import { useSessionsStore } from "../stores/sessions";
+import { useAgentQueueStore } from "../stores/agent_queue";
 import { hostsApi, type Host, type HostInput, type Reachability } from "../api/hosts";
 import { errorText } from "../lib/errors";
+import SortableTh from "../components/SortableTh.vue";
+import HostAvatar from "../components/HostAvatar.vue";
+import { loadHostSort, saveHostSort, sortHosts, toggleHostSort, type HostSortKey } from "../lib/hostSort";
+import { parseTimestamp, relativeTime } from "../lib/relativeTime";
+import { applySpot, markSeen, requestSpot } from "../lib/discover";
+import { useSettingsStore } from "../stores/settings";
+import type { HostRowStatus } from "../lib/hostSort";
+import { connectionLogsApi } from "../api/connection-logs";
+import { gateShown, isTyping, overlayOpen } from "../lib/gates";
+import { HOLD_MS, QUICK_LIMIT, assignDigits, isSearchKey, useQuickDigits } from "../lib/quickDigits";
+import { shortcutsHelpOpen } from "../lib/shortcutsHelp";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const router = useRouter();
 const store = useHostsStore();
 const identitiesStore = useIdentitiesStore();
+const agentQueue = useAgentQueueStore();
 const sessionsStore = useSessionsStore();
+const settingsStore = useSettingsStore();
+const ciStore = useCiStore();
+/**
+ * Что показать значком у сервера: последний известный статус его репозиториев.
+ * Если их несколько, важнее провал, затем идущая сборка. Данные — из памяти
+ * ядра, отдельных запросов список серверов не делает.
+ */
+const CI_ORDER = ["failed", "running", "queued", "manual", "cancelled", "success", "skipped", "unknown"];
+function ciStatusOf(hostId: number): string | null {
+  const known = ciStore.latest.filter((item) => item.hostId === hostId && item.status).map((item) => item.status as string);
+  if (known.length === 0) return null;
+  return [...known].sort((a, b) => CI_ORDER.indexOf(a) - CI_ORDER.indexOf(b))[0];
+}
 const connectError = ref<string | null>(null);
 const agentError = ref<string | null>(null);
 
@@ -56,9 +90,6 @@ const searchQuery = ref("");
 const selectedGroupId = ref<number | "all">("all");
 const panelOpen = ref(false);
 const panelHostId = ref<number | null>(null);
-const logsPanelOpen = ref(false);
-const logsHostId = ref<number | null>(null);
-const logsHostName = ref("");
 const probeStates = ref<Record<number, Reachability>>({});
 
 /** Чьё меню «⋯» открыто. Одно на список: открытие второго закрывает первое. */
@@ -75,14 +106,29 @@ function onMenuOpenChange(id: number, open: boolean) {
 function closeMenuOnScroll(e: Event) {
   if (menuHostId.value === null) return;
   if (e.target instanceof Element && e.target.closest("[role=menu]")) return;
+  // Событие прокрутки приходит и тогда, когда строка осталась на месте:
+  // список дорисовался после загрузки, прокрутилось что-то постороннее. Меню,
+  // только что открытое первым щелчком, от этого закрываться не должно.
+  const at = menuAnchorAt(menuHostId.value);
+  if (at && menuAnchor && Math.abs(at.top - menuAnchor.top) < 1 && Math.abs(at.left - menuAnchor.left) < 1) return;
   menuHostId.value = null;
 }
+/** Где стояла кнопка «⋯» строки, когда меню открылось. */
+let menuAnchor: { top: number; left: number } | null = null;
+function menuAnchorAt(id: number): { top: number; left: number } | null {
+  const rect = document.querySelector(`[data-host-menu="${id}"]`)?.getBoundingClientRect();
+  return rect ? { top: rect.top, left: rect.left } : null;
+}
+watch(menuHostId, (id) => {
+  menuAnchor = id === null ? null : menuAnchorAt(id);
+});
 onMounted(() => window.addEventListener("scroll", closeMenuOnScroll, true));
 onBeforeUnmount(() => window.removeEventListener("scroll", closeMenuOnScroll, true));
 
 onMounted(async () => {
-  await Promise.all([store.ensureLoaded(), identitiesStore.ensureLoaded()]);
-  if (store.hosts.length === 0) return;
+  await Promise.all([store.ensureLoaded(), identitiesStore.ensureLoaded(), settingsStore.ensureLoaded()]);
+  // Проверка выключена — ядро не спрашиваем вовсе: в столбце будет «—».
+  if (store.hosts.length === 0 || !probeOn.value) return;
   try {
     const result = await hostsApi.probe(store.hosts.map((host) => host.id));
     probeStates.value = Object.fromEntries(
@@ -110,8 +156,32 @@ const filteredHosts = computed(() => {
     );
   }
 
-  return result;
+  return sortHosts(result, sortState.value, {
+    group: (h) => store.groupName(h.groupId) || null,
+    identity: (h) => (h.identityId === null ? null : (identitiesStore.getById(h.identityId)?.label ?? null)),
+    status: (h) => rowStatus(h.id),
+  });
 });
+
+/** Сортировка списка; выбор человека переживает перезапуск. */
+const sortState = ref(loadHostSort());
+function onSort(key: HostSortKey) {
+  sortState.value = toggleHostSort(sortState.value, key);
+  saveHostSort(sortState.value);
+}
+
+/** «5 мин назад» стареет: пересчитываем раз в полминуты, пока список открыт. */
+const now = ref(Date.now());
+let clock: number | undefined;
+onMounted(() => {
+  clock = window.setInterval(() => (now.value = Date.now()), 30_000);
+});
+onBeforeUnmount(() => window.clearInterval(clock));
+function lastConnected(h: Host): { text: string; exact: string } | null {
+  const at = parseTimestamp(h.lastConnectedAt);
+  if (at === null) return null;
+  return { text: relativeTime(t, at, now.value, locale.value), exact: new Date(at).toLocaleString(locale.value) };
+}
 
 function editHost(id: number) {
   panelHostId.value = id;
@@ -123,25 +193,43 @@ function addHost() {
   panelOpen.value = true;
 }
 
-function openLogs(host: Host) {
-  logsHostId.value = host.id;
-  logsHostName.value = host.name;
-  logsPanelOpen.value = true;
+/** Страница сервера: история, файлы, графики, защита и остальное — вкладками. */
+function manageHost(id: number) {
+  markSeen("hostManage");
+  void router.push(`/hosts/${id}/manage`);
 }
 
 function identityName(id: number | null): string {
   return id === null ? "—" : (identitiesStore.getById(id)?.label ?? "—");
 }
 
-function probeState(hostId: number): Reachability {
+/** Проверка доступности включается в настройках; по умолчанию выключена. */
+const probeOn = computed(() => settingsStore.get("hosts.probe") === "1");
+/** Хосты, к которым в этом окне открыто подключение: известно без запросов в сеть. */
+const connectedHosts = computed(() => new Set(sessionsStore.sessions.filter((s) => s.status === "CONNECTED").map((s) => s.hostId)));
+
+/**
+ * Статус строки. Открытое подключение сильнее всего и не зависит от настройки.
+ * Проверка выключена — «—», а не «неизвестно»: это не сбой, проверять не просили.
+ */
+function rowStatus(hostId: number): HostRowStatus {
+  if (connectedHosts.value.has(hostId)) return "connected";
+  if (!probeOn.value) return "off";
   return probeStates.value[hostId] ?? "unknown";
 }
 
-function statusDotClass(hostId: number): string {
-  const state = probeState(hostId);
+/** «Подключён» — цвет акцента: это про окно, а не про сеть; «в сети» — зелёный. */
+function statusDotClass(state: HostRowStatus): string {
+  if (state === "connected") return "bg-accent";
   if (state === "reachable") return "bg-success";
   if (state === "unreachable") return "bg-on-surface-faint";
   return "bg-transparent border border-edge";
+}
+
+/** К настройке «Проверять доступность хостов», с подсветкой. */
+function openProbeSetting() {
+  requestSpot("hosts-probe");
+  void router.push({ path: "/settings", query: { section: "ssh" } }).then(applySpot);
 }
 
 async function connectHost(id: number) {
@@ -155,6 +243,73 @@ async function connectHost(id: number) {
     connectError.value = errorText(e);
   }
 }
+
+// --- Цифры быстрого открытия и «/» ---
+/** За сколько дней считаем подключения. */
+const QUICK_DAYS = 7;
+const digits = ref(new Map<number, string>());
+/** Место под цифры слева. Не снимается, пока перечитываем: иначе строки прыгали бы. */
+const digitColumn = ref(false);
+/** Сколько держать мышь на цифре, чтобы появилось объяснение. */
+const DIGIT_HINT_MS = 2000;
+/** Мышь на цифре этого сервера: общая подсказка строки в это время молчит. */
+const digitHover = ref<number | null>(null);
+/**
+ * Цифры раздаём при входе в библиотеку и до ухода из неё не меняем: иначе под
+ * пальцем оказался бы другой сервер. Пока новые не пришли, цифр нет.
+ */
+async function loadDigits() {
+  digits.value = new Map();
+  digitHover.value = null;
+  try {
+    digits.value = assignDigits(await connectionLogsApi.popular(QUICK_DAYS, QUICK_LIMIT));
+  } catch (e) {
+    // Без цифр библиотека работает как обычно.
+    console.error("hosts_popular:", e);
+  }
+  digitColumn.value = digits.value.size > 0;
+}
+onMounted(loadDigits);
+// Страница остаётся смонтированной под вкладкой сервера: возврат — тоже вход.
+watch(
+  () => sessionsStore.activeSessionId,
+  (id) => {
+    if (id === null) void loadDigits();
+  },
+);
+
+/** Библиотека на экране, и над ней нет ни окна, ни меню, ни вопроса. */
+function libraryFree(): boolean {
+  return sessionsStore.activeSessionId === null && !panelOpen.value && !gateShown.value && !overlayOpen();
+}
+const held = useQuickDigits({
+  hostOf: (digit) => [...digits.value].find(([id, d]) => d === digit && store.getHost(id))?.[0],
+  free: libraryFree,
+  open: connectHost,
+});
+const heldName = computed(() => (held.value ? (store.getHost(held.value.hostId)?.name ?? "") : ""));
+
+const searchInput = ref<HTMLInputElement | null>(null);
+/** Где был фокус до «/»: туда его вернёт Esc. */
+let beforeSearch: Element | null = null;
+function onSearchKey(e: KeyboardEvent) {
+  if (!isSearchKey(e) || isTyping(e.target) || !libraryFree()) return;
+  e.preventDefault();
+  beforeSearch = document.activeElement;
+  searchInput.value?.focus();
+  searchInput.value?.select();
+}
+function onSearchEsc() {
+  if (searchQuery.value !== "") return;
+  searchInput.value?.blur();
+  // Поиск мог убрать строку и показать заново: это уже другой элемент.
+  const row = beforeSearch?.closest<HTMLElement>("[data-host-id]")?.dataset.hostId;
+  const back = beforeSearch?.isConnected || !row ? beforeSearch : document.querySelector(`[data-host-id="${row}"]`);
+  if (back instanceof HTMLElement && back.isConnected) back.focus();
+  beforeSearch = null;
+}
+onMounted(() => window.addEventListener("keydown", onSearchKey));
+onBeforeUnmount(() => window.removeEventListener("keydown", onSearchKey));
 
 function deleteHost(id: number) {
   const h = store.hosts.find((x) => x.id === id) ?? null;
@@ -287,11 +442,21 @@ function onRowSpace(id: number, e: KeyboardEvent) {
       <div class="relative flex-1 min-w-[240px] max-w-xl">
         <Search :size="16" class="absolute left-3 top-1/2 icon-center-y text-on-surface-muted" />
         <input
+          ref="searchInput"
           v-model="searchQuery"
           type="text"
           :placeholder="t('hosts.search')"
-          class="w-full bg-surface-card border border-edge rounded-r8 pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-accent"
+          aria-keyshortcuts="/"
+          data-testid="hosts-search"
+          class="peer w-full bg-surface-card border border-edge rounded-r8 pl-9 pr-9 py-2 text-sm focus:outline-none focus:border-accent"
+          @keydown.esc="onSearchEsc"
         />
+        <kbd
+          v-if="searchQuery === ''"
+          aria-hidden="true"
+          class="pointer-events-none absolute right-3 top-1/2 icon-center-y rounded border border-edge px-1.5 font-mono text-[11px] text-on-surface-muted peer-focus:hidden"
+          >/</kbd
+        >
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
@@ -372,22 +537,57 @@ function onRowSpace(id: number, e: KeyboardEvent) {
       </div>
 
       <div class="overflow-x-auto">
-        <table class="w-full min-w-[900px] border-collapse" data-testid="hosts-table">
+        <table class="w-full min-w-[1040px] border-collapse" data-testid="hosts-table">
           <thead>
             <tr class="border-b border-edge-subtle text-left">
-              <th class="px-3 py-2 text-overline uppercase text-on-surface-muted">
-                {{ t("hosts.table.host") }}
-              </th>
-              <th class="px-3 py-2 text-overline uppercase text-on-surface-muted">
-                {{ t("hosts.table.group") }}
-              </th>
-              <th class="px-3 py-2 text-overline uppercase text-on-surface-muted">
-                {{ t("hosts.table.identity") }}
-              </th>
-              <th class="px-3 py-2 text-overline uppercase text-on-surface-muted">AGENT</th>
-              <th class="px-3 py-2 text-overline uppercase text-on-surface-muted">
-                {{ t("hosts.table.status") }}
-              </th>
+              <SortableTh
+                :label="t('hosts.table.host')"
+                :active="sortState.key === 'name'"
+                :descending="sortState.descending"
+                testid="hosts-sort-name"
+                :class="digitColumn ? 'pl-10' : ''"
+                @sort="onSort('name')"
+              />
+              <SortableTh
+                :label="t('hosts.table.group')"
+                :active="sortState.key === 'group'"
+                :descending="sortState.descending"
+                testid="hosts-sort-group"
+                @sort="onSort('group')"
+              />
+              <SortableTh
+                :label="t('hosts.table.identity')"
+                :active="sortState.key === 'identity'"
+                :descending="sortState.descending"
+                testid="hosts-sort-identity"
+                @sort="onSort('identity')"
+              />
+              <th scope="col" class="px-3 py-2 text-overline uppercase text-on-surface-muted">AGENT</th>
+              <SortableTh
+                :label="t('hosts.table.status')"
+                :active="sortState.key === 'status'"
+                :descending="sortState.descending"
+                testid="hosts-sort-status"
+                @sort="onSort('status')"
+              >
+                <button
+                  v-if="!probeOn"
+                  type="button"
+                  class="ml-2 text-[11px] font-normal normal-case text-on-surface-muted underline decoration-dotted underline-offset-2 hover:text-on-surface"
+                  data-testid="hosts-probe-off"
+                  @click="openProbeSetting"
+                >
+                  {{ t("hosts.status.probeOff") }}
+                </button>
+              </SortableTh>
+              <SortableTh
+                :label="t('hosts.table.last')"
+                :active="sortState.key === 'last'"
+                :descending="sortState.descending"
+                testid="hosts-sort-last"
+                :title="t('hosts.table.lastHint')"
+                @sort="onSort('last')"
+              />
               <th class="px-3 py-2 text-overline uppercase text-on-surface-muted text-right">
                 {{ t("palette.section.actions") }}
               </th>
@@ -398,24 +598,82 @@ function onRowSpace(id: number, e: KeyboardEvent) {
               v-for="h in filteredHosts"
               :key="h.id"
               data-testid="host-row"
+              :data-host-id="h.id"
               tabindex="0"
               :aria-description="t('hosts.rowHint')"
-              :title="t('hosts.rowHint')"
+              :title="digitHover === h.id ? undefined : t('hosts.rowHint')"
+              :aria-keyshortcuts="digits.get(h.id)"
+              :data-held="held?.hostId === h.id || undefined"
               class="h-14 border-b border-edge-subtle hover:bg-surface-alt focus:bg-surface-alt focus:outline-none focus-visible:ring-1 focus-visible:ring-accent cursor-pointer"
+              :class="held?.hostId === h.id ? 'bg-surface-alt' : ''"
               @dblclick="onRowDblClick(h.id, $event)"
               @contextmenu.prevent="menuHostId = h.id"
               @keydown.enter="onRowEnter(h.id, $event)"
               @keydown.space="onRowSpace(h.id, $event)"
             >
-              <td class="px-3 py-3">
+              <td class="relative px-3 py-3" :class="digitColumn ? 'pl-10' : ''">
+                <!-- Отсчёт удержания цифры: полоса по нижнему краю, высоту строки не меняет. -->
+                <span
+                  v-if="held?.hostId === h.id"
+                  aria-hidden="true"
+                  data-testid="host-hold-bar"
+                  class="absolute bottom-0 left-0 h-1 rounded-full bg-accent"
+                  :style="{ width: `${held.progress * 100}%` }"
+                />
+                <!-- Цифра быстрого открытия: клавишу держат три секунды. -->
+                <template v-if="digits.has(h.id)">
+                  <TooltipProvider :delay-duration="DIGIT_HINT_MS" :skip-delay-duration="0">
+                    <TooltipRoot>
+                      <TooltipTrigger as-child>
+                        <kbd
+                          aria-hidden="true"
+                          data-testid="host-digit"
+                          class="absolute left-2 top-1/2 -translate-y-1/2 rounded border border-edge bg-surface-alt px-1.5 font-mono text-[11px] font-normal text-on-surface-muted"
+                          @pointerenter="digitHover = h.id"
+                          @pointerleave="digitHover = null"
+                          >{{ digits.get(h.id) }}</kbd
+                        >
+                      </TooltipTrigger>
+                      <TooltipPortal>
+                        <TooltipContent
+                          side="bottom"
+                          align="start"
+                          :side-offset="6"
+                          :collision-padding="8"
+                          data-testid="host-digit-hint"
+                          class="z-50 max-w-xs rounded-r8 border border-edge bg-surface-card px-3 py-2 text-xs text-on-surface shadow-e2"
+                        >
+                          {{ t("hosts.quick.hint", { n: HOLD_MS / 1000, days: QUICK_DAYS }) }}
+                        </TooltipContent>
+                      </TooltipPortal>
+                    </TooltipRoot>
+                  </TooltipProvider>
+                  <span class="sr-only">{{ t("hosts.quick.title", { digit: digits.get(h.id), n: HOLD_MS / 1000 }) }}</span>
+                </template>
                 <div class="flex items-center gap-3 min-w-0">
-                  <span
-                    class="w-9 h-9 rounded-r8 bg-surface-alt flex items-center justify-center shrink-0 text-on-surface-muted"
-                  >
-                    <Server :size="17" />
-                  </span>
+                  <HostAvatar :name="h.name" :avatar="h.avatar" :os-id="h.osId" :size="36" />
                   <div class="min-w-0">
-                    <div class="text-body font-semibold text-on-surface break-words">{{ h.name }}</div>
+                    <div class="flex items-center gap-1.5 text-body font-semibold text-on-surface break-words">
+                      {{ h.name }}
+                      <!-- Последний известный статус CI: только у серверов с привязанным репозиторием. -->
+                      <button
+                        v-if="ciStatusOf(h.id)"
+                        type="button"
+                        class="inline-flex rounded p-0.5 hover:bg-surface-alt"
+                        data-testid="host-ci-status"
+                        @click.stop="router.push(`/hosts/${h.id}/ci`)"
+                      >
+                        <CiStatusIcon :status="ciStatusOf(h.id)!" :size="13" />
+                      </button>
+                      <!-- Очередь агента (#318): сколько подтверждённых задач ждёт на этом сервере. -->
+                      <span
+                        v-if="agentQueue.waitingCount(h.id) > 0"
+                        class="ml-1.5 inline-block rounded-r6 bg-warning-soft px-1.5 align-middle text-[11px] font-normal text-warning-text"
+                        data-testid="host-queue-badge"
+                      >
+                        {{ t("agentQueue.badge", { n: agentQueue.waitingCount(h.id) }) }}
+                      </span>
+                    </div>
                     <div class="font-mono text-mono text-on-surface-muted break-all">
                       {{ h.username }}@{{ h.hostname }}
                     </div>
@@ -445,10 +703,27 @@ function onRowSpace(id: number, e: KeyboardEvent) {
                 />
               </td>
               <td class="px-3 py-3">
-                <div class="flex items-center gap-2 text-xs text-on-surface-muted">
-                  <span class="w-2 h-2 rounded-full shrink-0" :class="statusDotClass(h.id)" />
-                  <span>{{ t(`hosts.status.${probeState(h.id)}`) }}</span>
+                <span v-if="rowStatus(h.id) === 'off'" class="text-xs text-on-surface-faint" data-testid="host-status" data-status="off">—</span>
+                <div
+                  v-else
+                  class="flex items-center gap-2 text-xs"
+                  :class="rowStatus(h.id) === 'connected' ? 'text-on-surface' : 'text-on-surface-muted'"
+                  data-testid="host-status"
+                  :data-status="rowStatus(h.id)"
+                >
+                  <span class="w-2 h-2 rounded-full shrink-0" :class="statusDotClass(rowStatus(h.id))" />
+                  <span>{{ t(`hosts.status.${rowStatus(h.id)}`) }}</span>
                 </div>
+              </td>
+              <td class="px-3 py-3 text-xs text-on-surface-muted whitespace-nowrap" data-testid="host-last-connected">
+                <!-- Коротко в ячейке, точное время — в подсказке. -->
+                <time
+                  v-if="lastConnected(h)"
+                  :datetime="new Date(parseTimestamp(h.lastConnectedAt)!).toISOString()"
+                  :title="lastConnected(h)!.exact"
+                  >{{ lastConnected(h)!.text }}</time
+                >
+                <span v-else class="text-on-surface-faint">{{ t("hosts.table.never") }}</span>
               </td>
               <td class="px-3 py-3">
                 <div class="flex items-center justify-end gap-1">
@@ -460,6 +735,15 @@ function onRowSpace(id: number, e: KeyboardEvent) {
                     @click="connectHost(h.id)"
                   >
                     <LogIn :size="17" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="host-manage"
+                    class="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-r8 border border-edge text-xs text-on-surface hover:bg-surface-card"
+                    @click="manageHost(h.id)"
+                  >
+                    <SlidersHorizontal :size="14" />
+                    {{ t("hostHub.manage") }}
                   </button>
                   <button
                     type="button"
@@ -481,6 +765,7 @@ function onRowSpace(id: number, e: KeyboardEvent) {
                         :title="t('palette.section.actions')"
                         :aria-label="t('palette.section.actions')"
                         data-testid="host-actions-menu"
+                        :data-host-menu="h.id"
                       >
                         <MoreHorizontal :size="17" />
                       </button>
@@ -496,14 +781,8 @@ function onRowSpace(id: number, e: KeyboardEvent) {
                         data-testid="host-actions-list"
                         class="z-50 w-52 rounded-r8 border border-edge bg-surface-card shadow-e2 p-1 focus:outline-none"
                       >
-                        <DropdownMenuItem
-                          data-testid="host-menu-logs"
-                          class="flex items-center gap-2 px-3 py-2 rounded-r6 text-xs text-on-surface-muted cursor-pointer outline-none data-[highlighted]:bg-surface-alt data-[highlighted]:text-on-surface"
-                          @select="openLogs(h)"
-                        >
-                          <Clock :size="14" />
-                          {{ t("connectionLogs.title") }}
-                        </DropdownMenuItem>
+                        <!-- Короткие действия. Всё остальное о сервере — на его
+                             странице, кнопка «Управление» в строке. -->
                         <!-- «Доверие на время» (#305): только там, где агенту открыт доступ. -->
                         <DropdownMenuItem
                           v-if="h.agentAccess"
@@ -533,15 +812,26 @@ function onRowSpace(id: number, e: KeyboardEvent) {
       </div>
 
       <p class="mt-5 text-xs text-on-surface-muted">{{ t("hosts.agentListHint") }}</p>
+      <button type="button" class="mt-1 text-xs text-accent-text hover:underline" data-testid="shortcuts-open" @click="shortcutsHelpOpen = true">
+        {{ t("shortcuts.title") }}
+      </button>
     </div>
 
-    <HostFormPanel v-model:open="panelOpen" :host-id="panelHostId" @saved="store.fetchAll()" />
+    <!-- Что откроется, пока держат цифру: видно, даже если строка прокручена или скрыта поиском. -->
+    <div
+      v-if="held"
+      aria-hidden="true"
+      data-testid="host-hold"
+      class="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 rounded-r8 border border-accent bg-surface-card px-4 py-2 text-sm text-on-surface shadow-e2"
+    >
+      {{ t("hosts.quick.holding", { name: heldName, n: held.secondsLeft }) }}
+    </div>
+    <!-- Вслух — один раз, без пересказа каждой секунды. -->
+    <p role="status" class="sr-only" data-testid="host-hold-status">
+      {{ held ? t("hosts.quick.holding", { name: heldName, n: HOLD_MS / 1000 }) : "" }}
+    </p>
 
-    <ConnectionLogsPanel
-      v-model:open="logsPanelOpen"
-      :host-id="logsHostId ?? 0"
-      :host-name="logsHostName"
-    />
+    <HostFormPanel v-model:open="panelOpen" :host-id="panelHostId" @saved="store.fetchAll()" />
 
     <SshImportModal v-model:open="importModalOpen" @imported="store.fetchAll()" />
 

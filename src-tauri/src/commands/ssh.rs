@@ -2,16 +2,18 @@ use crate::db::models::{Host, Identity};
 use crate::keyring_store::kinds;
 use crate::known_hosts::{self, KnownHost};
 use crate::master::MasterKeyring;
+use crate::ssh::login_method::{login_method, First, LoginMethod, Outcome};
 use crate::ssh::manager::{PendingHostKeyPrompt, SessionSnapshot};
-use crate::ssh::session::{SessionCmd, SessionEvent, SessionHandle, SessionStatus};
+use crate::ssh::session::{CloseReason, SessionCmd, SessionEvent, SessionHandle, SessionStatus};
 use crate::AppState;
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::HashAlg;
-use russh::keys::ssh_key::PublicKey;
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
-use russh::ChannelMsg;
+use russh::keys::agent::AgentIdentity;
+use russh::keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{ChannelMsg, ChannelOpenFailure};
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
@@ -26,14 +28,18 @@ use uuid::Uuid;
 // `agent_access` (см. тест ниже).
 const HOST_FIELDS: &str = "id, group_id, name, hostname, port, username, identity_id, \
     auth_method, color, icon, jump_host_id, forward_agent, agent_access, agent_sudo_read, \
-    agent_notes, keep_alive_interval, description, last_connected_at, created_at, updated_at";
+    agent_notes, keep_alive_interval, description, record_mode, last_connected_at, os_id, avatar, created_at, updated_at";
 
 const IDENTITY_FIELDS: &str = "id, label, kind, key_path, keyring_ref, has_passphrase, \
     has_totp, public_key, created_at, updated_at";
 
 const SESSION_STATUS_EVENT: &str = "session:status";
 const SESSION_DATA_EVENT: &str = "session:data";
+/// Текущая папка терминала по OSC 7 (#133).
+const SESSION_CWD_EVENT: &str = "session:cwd";
 const SESSION_CLOSED_EVENT: &str = "session:closed";
+/// Запись сессии началась или кончилась (кнопкой, автозаписью или вместе с сессией).
+const RECORDING_EVENT: &str = "recording://changed";
 const SESSION_HOST_KEY_PROMPT_EVENT: &str = "session:host_key_prompt";
 const SESSION_AUTH_PROMPT_EVENT: &str = "session:auth_prompt";
 
@@ -52,12 +58,18 @@ pub struct ConnectResponse {
 #[serde(rename_all = "camelCase")]
 pub struct HostKeyPromptPayload {
     pub session_id: Uuid,
+    /// Номер самого вопроса: в цепочке через промежуточный хост номер сессии
+    /// один на все звенья, а ответ должен попасть в тот вопрос, что на экране.
+    pub prompt_id: Uuid,
     pub hostname: String,
     pub key_type: String,
     pub fingerprint: String,
     pub kind: HostKeyPromptKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_fingerprint: Option<String>,
+    /// Этот самый ключ человек уже убирал на этом устройстве (вопрос «новый
+    /// сервер»): окну стоит сказать об этом, а не показывать спокойный вопрос.
+    pub previously_forgotten: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -75,10 +87,59 @@ struct ClientHandler {
     app: AppHandle,
     manager: crate::ssh::SshManager,
     forwards: crate::forwarding::ForwardManager,
+    allowed: AllowedChannels,
+}
+
+/// Какие каналы сервер вправе открывать к нам сам.
+///
+/// Решаем мы, а не библиотека: обработчик она вызывает для любого сервера
+/// цепочки, просили мы его об этом или нет.
+struct AllowedChannels {
+    /// Промежуточным серверам нельзя ничего: они только передают поток дальше.
+    is_target: bool,
+    /// Запрашивали ли мы проброс агента.
+    agent_requested: Arc<AtomicBool>,
+}
+
+impl AllowedChannels {
+    fn agent(&self) -> bool {
+        self.is_target && self.agent_requested.load(Ordering::SeqCst)
+    }
+
+    /// Соединения с проброшенного порта. Есть ли для порта правило, проверяет
+    /// рантайм пробросов; номер подключения у всей цепочки один, поэтому
+    /// промежуточный сервер он от целевого не отличит.
+    fn forwarded_port(&self) -> bool {
+        self.is_target
+    }
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    /// Чем договорились с сервером. Иначе не узнать, был ли обмен ключами
+    /// постквантовым. Зовётся и при каждом повторном обмене.
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &russh::Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // У этих шифров проверка целостности своя: названный MAC не используется.
+        let cipher = names.client_cipher.as_ref();
+        let mac = if cipher.contains("poly1305") || cipher.contains("gcm") {
+            "внутри шифра"
+        } else {
+            names.client_mac.as_ref()
+        };
+        info!(
+            target: "ssh",
+            "session {}: обмен ключами {}, шифр {cipher}, MAC {mac}",
+            self.session_id,
+            names.kex.as_ref(),
+        );
+        Ok(())
+    }
 
     /// Соединение, пришедшее на проброшенный порт сервера (#130a).
     ///
@@ -92,14 +153,26 @@ impl client::Handler for ClientHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let forwards = self.forwards.clone();
         let session_id = self.session_id;
         let address = connected_address.to_string();
+        if !self.allowed.forwarded_port() {
+            warn!(
+                target: "forward",
+                "session {session_id}: промежуточный сервер {} открыл канал на {address}:{connected_port} — отказано",
+                self.hostname
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         tokio::spawn(async move {
             if let Err(e) = forwards
-                .serve_remote_connection(session_id, connected_port, channel)
+                .serve_remote_connection(session_id, connected_port, channel, reply)
                 .await
             {
                 warn!(
@@ -118,26 +191,35 @@ impl client::Handler for ClientHandler {
     async fn server_channel_open_agent_forward(
         &mut self,
         channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let session_id = self.session_id;
-        // Канал уже подтверждён серверу, и молча бросить его нельзя: удалённый
-        // `ssh` или `git` будут ждать ответа агента до тайм-аута. Если агента
-        // у нас нет, канал закрываем сразу — они увидят обрыв и пойдут дальше.
+        if !self.allowed.agent() {
+            warn!(
+                target: "ssh.agent",
+                "session {session_id}: {} просит агента без нашего запроса — отказано", self.hostname
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        // Нет агента — отказываем сразу: иначе удалённый `ssh` или `git` ждали
+        // бы его ответа до тайм-аута.
         let Some(sock) = agent_socket_path() else {
             warn!(
                 target: "ssh.agent",
                 "session {session_id}: сервер запросил агента, но SSH_AUTH_SOCK не задан"
             );
-            tokio::spawn(async move {
-                let _ = channel.close().await;
-            });
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
 
         tokio::spawn(async move {
             match open_agent_stream(&sock).await {
                 Ok(mut agent) => {
+                    reply.accept().await;
                     let mut stream = channel.into_stream();
                     if let Err(e) = tokio::io::copy_bidirectional(&mut agent, &mut stream).await {
                         warn!(target: "ssh.agent", "session {session_id}: обмен с агентом прерван: {e}");
@@ -145,7 +227,7 @@ impl client::Handler for ClientHandler {
                 }
                 Err(e) => {
                     warn!(target: "ssh.agent", "session {session_id}: не удалось открыть сокет агента: {e}");
-                    let _ = channel.close().await;
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
                 }
             }
         });
@@ -154,8 +236,18 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Сертификатов мы не предлагаем, и прислать его сервер не может. Прислал —
+        // отказ: проверить, кто его выдал, нечем.
+        let PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_key
+        else {
+            warn!(target: "ssh.tofu", "session {}: сервер прислал сертификат вместо ключа — отказано", self.session_id);
+            return Ok(false);
+        };
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let key_type = server_public_key.algorithm().as_str().to_string();
 
@@ -171,19 +263,27 @@ impl client::Handler for ClientHandler {
         match verdict {
             known_hosts::Verdict::Known => {
                 info!(target: "ssh.tofu", "session {}: known host key matches", self.session_id);
+                crate::traces::note_server_key(self.session_id, format!("{key_type} {fingerprint}"));
                 Ok(true)
             }
             other => {
-                let (kind, previous) = match other {
-                    known_hosts::Verdict::Changed { previous } => {
-                        (HostKeyPromptKind::Changed, Some(previous))
+                let (kind, previous, previously_forgotten) = match other {
+                    known_hosts::Verdict::Changed {
+                        previous,
+                        forgotten,
+                    } => (HostKeyPromptKind::Changed, Some(previous), forgotten),
+                    known_hosts::Verdict::New { forgotten } => {
+                        (HostKeyPromptKind::New, None, forgotten)
                     }
-                    _ => (HostKeyPromptKind::New, None),
+                    known_hosts::Verdict::Known => (HostKeyPromptKind::New, None, false),
                 };
                 info!(target: "ssh.tofu", "session {}: TOFU prompt needed, kind={:?}", self.session_id, kind);
 
+                let (key_type_note, fingerprint_note) = (key_type.clone(), fingerprint.clone());
                 let (tx, rx) = oneshot::channel();
+                let prompt_id = Uuid::new_v4();
                 let prompt = PendingHostKeyPrompt {
+                    prompt_id,
                     hostname: self.hostname.clone(),
                     key_type: key_type.clone(),
                     fingerprint: fingerprint.clone(),
@@ -198,11 +298,13 @@ impl client::Handler for ClientHandler {
 
                 let payload = HostKeyPromptPayload {
                     session_id: self.session_id,
+                    prompt_id,
                     hostname: self.hostname.clone(),
                     key_type,
                     fingerprint,
                     kind,
                     previous_fingerprint: previous,
+                    previously_forgotten,
                 };
                 crate::attention::needs_decision(&self.app).await;
                 if let Err(e) = self.app.emit(SESSION_HOST_KEY_PROMPT_EVENT, &payload) {
@@ -214,6 +316,12 @@ impl client::Handler for ClientHandler {
                 match rx.await {
                     Ok(accepted) => {
                         info!(target: "ssh.tofu", "session {}: user responded accepted={}", self.session_id, accepted);
+                        if accepted {
+                            crate::traces::note_server_key(
+                                self.session_id,
+                                format!("{key_type_note} {fingerprint_note}"),
+                            );
+                        }
                         Ok(accepted)
                     }
                     Err(_) => {
@@ -258,10 +366,21 @@ async fn load_identity(pool: &SqlitePool, identity_id: i64) -> Result<Identity, 
 }
 
 fn emit_status(app: &AppHandle, session_id: Uuid, status: SessionStatus, error: Option<String>) {
+    emit_status_with(app, session_id, status, error, None);
+}
+
+fn emit_status_with(
+    app: &AppHandle,
+    session_id: Uuid,
+    status: SessionStatus,
+    error: Option<String>,
+    reason: Option<CloseReason>,
+) {
     let payload = SessionEvent::Status {
         session_id,
         status,
         error,
+        reason,
     };
     if let Err(e) = app.emit(SESSION_STATUS_EVENT, &payload) {
         error!(target: "ssh", "emit status failed: {e}");
@@ -272,6 +391,19 @@ fn emit_data(app: &AppHandle, session_id: Uuid, chunk: Vec<u8>) {
     let payload = SessionEvent::Data { session_id, chunk };
     if let Err(e) = app.emit(SESSION_DATA_EVENT, &payload) {
         error!(target: "ssh", "emit data failed: {e}");
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionCwd<'a> {
+    session_id: Uuid,
+    path: &'a str,
+}
+
+fn emit_cwd(app: &AppHandle, session_id: Uuid, path: &str) {
+    if let Err(e) = app.emit(SESSION_CWD_EVENT, &SessionCwd { session_id, path }) {
+        error!(target: "ssh", "emit cwd failed: {e}");
     }
 }
 
@@ -423,7 +555,9 @@ const WINDOWS_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 /// именованный канал, и переменную обычно никто не задаёт; а если её выставил
 /// Git Bash, там unix-путь msys, который нам не открыть, — такой пропускаем.
 fn agent_socket_path() -> Option<String> {
-    let env = std::env::var("SSH_AUTH_SOCK").ok().filter(|v| !v.is_empty());
+    let env = std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .filter(|v| !v.is_empty());
     #[cfg(windows)]
     {
         Some(
@@ -509,7 +643,7 @@ async fn authenticate_via_agent(
                 .map_err(|e| format!("не удалось разобрать публичный ключ identity: {e}"))?;
             let matched: Vec<_> = identities
                 .into_iter()
-                .filter(|k| k.key_data() == parsed.key_data())
+                .filter(|k| k.public_key().key_data() == parsed.key_data())
                 .collect();
             if matched.is_empty() {
                 return Err(
@@ -529,11 +663,21 @@ async fn authenticate_via_agent(
         .flatten();
 
     for key in candidates {
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let result = session
-            .authenticate_publickey_with(host.username.clone(), key, rsa_hash, &mut agent)
-            .await
-            .map_err(|e| format!("ssh-agent auth failed: {e}"))?;
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let user = host.username.clone();
+        let result = match key {
+            AgentIdentity::PublicKey { key, .. } => {
+                session
+                    .authenticate_publickey_with(user, key, rsa_hash, &mut agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                session
+                    .authenticate_certificate_with(user, certificate, rsa_hash, &mut agent)
+                    .await
+            }
+        }
+        .map_err(|e| format!("ssh-agent auth failed: {e}"))?;
         if result.success() {
             info!(target: "ssh.agent", "принят ключ из агента {fingerprint}");
             return Ok(true);
@@ -678,7 +822,7 @@ async fn request_answers_from_user(
 /// `journalctl` без `-n` вернёт сотни мегабайт, и они пойдут в память, а
 /// оттуда — в контекст агента. Полмегабайта хватает любому разумному выводу,
 /// а обрезку мы честно отмечаем.
-const EXEC_OUTPUT_LIMIT: usize = 512 * 1024;
+pub(crate) const EXEC_OUTPUT_LIMIT: usize = 512 * 1024;
 
 /// Сколько ждать читающую команду.
 ///
@@ -708,6 +852,17 @@ async fn run_exec<H: client::Handler>(
     command: &str,
     limit: crate::ssh::session::ExecLimit,
 ) -> Result<crate::ssh::session::ExecResult, String> {
+    run_exec_in(session, command, None, limit).await
+}
+
+/// То же, но с данными на входе команды: отправляются сразу после запуска, затем
+/// вход закрывается (`sh -s` читает до конца).
+async fn run_exec_in<H: client::Handler>(
+    session: &Handle<H>,
+    command: &str,
+    stdin: Option<&[u8]>,
+    limit: crate::ssh::session::ExecLimit,
+) -> Result<crate::ssh::session::ExecResult, String> {
     let mut channel = session
         .channel_open_session()
         .await
@@ -720,6 +875,16 @@ async fn run_exec<H: client::Handler>(
         .exec(true, command)
         .await
         .map_err(|e| format!("не удалось запустить команду: {e}"))?;
+    if let Some(bytes) = stdin {
+        channel
+            .data(bytes)
+            .await
+            .map_err(|e| format!("не удалось передать данные команде: {e}"))?;
+        channel
+            .eof()
+            .await
+            .map_err(|e| format!("не удалось закрыть вход команды: {e}"))?;
+    }
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -734,7 +899,8 @@ async fn run_exec<H: client::Handler>(
         let Ok(next) = tokio::time::timeout_at(deadline, channel.wait()).await else {
             let _ = channel.close().await;
             return match limit {
-                crate::ssh::session::ExecLimit::Fail(d) => Err(crate::errors::invalid(
+                crate::ssh::session::ExecLimit::Fail(d)
+                | crate::ssh::session::ExecLimit::Step(d) => Err(crate::errors::invalid(
                     "ssh",
                     format!("команда не уложилась в {} с", d.as_secs()),
                     crate::errors::codes::SSH_COMMAND_TIMEOUT,
@@ -758,6 +924,14 @@ async fn run_exec<H: client::Handler>(
                     let room = EXEC_OUTPUT_LIMIT.saturating_sub(stdout.len());
                     stdout.extend_from_slice(&data[..room]);
                     truncated = true;
+                    // Предел достигнут: у читающей команды дочитывать до срока
+                    // незачем, а команда, которую не слушают, только занимает
+                    // канал. Шаг плана дочитывается: закрытие убило бы его
+                    // посреди изменения.
+                    if limit.closes_on_output_limit() {
+                        let _ = channel.close().await;
+                        break;
+                    }
                 } else {
                     stdout.extend_from_slice(&data);
                 }
@@ -768,6 +942,10 @@ async fn run_exec<H: client::Handler>(
                     let room = EXEC_OUTPUT_LIMIT.saturating_sub(stderr.len());
                     stderr.extend_from_slice(&data[..room]);
                     truncated = true;
+                    if limit.closes_on_output_limit() {
+                        let _ = channel.close().await;
+                        break;
+                    }
                 } else {
                     stderr.extend_from_slice(&data);
                 }
@@ -802,9 +980,14 @@ async fn authenticate_hop(
     app: &AppHandle,
     manager: &crate::ssh::SshManager,
     session_id: Uuid,
-) -> Result<(), String> {
+) -> Result<LoginMethod, String> {
     // Первый метод — тот, что выбрал пользователь: пароль, ключ или агент.
     // Ровно как `ssh user@host`.
+    let first = match &material {
+        AuthMaterial::Password(_) => First::Password,
+        AuthMaterial::PrivateKey { .. } => First::Key,
+        AuthMaterial::Agent { .. } => First::Agent,
+    };
     let result = match material {
         AuthMaterial::Password(password) => session
             .authenticate_password(host.username.clone(), password)
@@ -827,7 +1010,8 @@ async fn authenticate_hop(
                 .map_err(|e| format!("auth send failed: {e}"))?
         }
         AuthMaterial::Agent { public_key } => {
-            return authenticate_via_agent_checked(session, host, public_key.as_deref()).await;
+            authenticate_via_agent_checked(session, host, public_key.as_deref()).await?;
+            return Ok(LoginMethod::Agent);
         }
     };
 
@@ -837,31 +1021,39 @@ async fn authenticate_hop(
     //
     // Сюда попадают обе типовые ситуации: ключ принят частично и сервер ждёт
     // ещё чего-то, либо основной метод отклонён, но остался интерактивный.
-    let ok = match result {
-        russh::client::AuthResult::Success => true,
+    let (outcome, answered) = match result {
+        russh::client::AuthResult::Success => (Outcome::Accepted, false),
         russh::client::AuthResult::Failure {
-            remaining_methods, ..
-        } if remaining_methods
-            .iter()
-            .any(|m| matches!(m, russh::MethodKind::KeyboardInteractive)) =>
-        {
-            authenticate_keyboard_interactive(session, host, app, manager, session_id).await?
+            remaining_methods,
+            partial_success,
+        } => {
+            let outcome = if partial_success {
+                Outcome::Partial
+            } else {
+                Outcome::Rejected
+            };
+            let can_ask = remaining_methods
+                .iter()
+                .any(|m| matches!(m, russh::MethodKind::KeyboardInteractive));
+            let answered = can_ask
+                && authenticate_keyboard_interactive(session, host, app, manager, session_id)
+                    .await?;
+            (outcome, answered)
         }
-        russh::client::AuthResult::Failure { .. } => false,
     };
 
-    if !ok {
-        return Err(crate::errors::invalid(
-            "ssh",
-            format!(
-                "аутентификация отклонена для {}@{}",
-                host.username,
-                host_address_label(host)
-            ),
-            crate::errors::codes::SSH_AUTH_FAILED,
-        ));
+    if let Some(method) = login_method(first, outcome, answered) {
+        return Ok(method);
     }
-    Ok(())
+    Err(crate::errors::invalid(
+        "ssh",
+        format!(
+            "аутентификация отклонена для {}@{}",
+            host.username,
+            host_address_label(host)
+        ),
+        crate::errors::codes::SSH_AUTH_FAILED,
+    ))
 }
 
 /// Аутентификация агентом с прежней проверкой результата.
@@ -885,25 +1077,32 @@ async fn authenticate_via_agent_checked(
     }
 }
 
+/// `by_user` — подключается человек; `false` — окно само (восстановление
+/// вкладок), `None` — агент или сама программа, без вкладки. Нужно для «частых
+/// серверов» (`hosts_popular`), времени последнего подключения и вопроса при
+/// выходе.
 #[tauri::command]
 pub async fn ssh_connect(
     state: State<'_, AppState>,
     app: AppHandle,
     host_id: i64,
+    by_user: Option<bool>,
 ) -> Result<ConnectResponse, String> {
-    connect_session(state, app, host_id, false).await
+    connect_session(state, app, host_id, false, by_user).await
 }
 
 /// Соединение только для файлов (экран SFTP): та же проверка ключа хоста и
 /// вход, что у терминала, но без PTY и оболочки на сервере. Во вкладки не
-/// попадает; закрывается обычным `ssh_disconnect`.
+/// попадает; закрывается обычным `ssh_disconnect`. `by_user` — как у
+/// `ssh_connect`.
 #[tauri::command]
 pub async fn sftp_connect(
     state: State<'_, AppState>,
     app: AppHandle,
     host_id: i64,
+    by_user: Option<bool>,
 ) -> Result<ConnectResponse, String> {
-    connect_session(state, app, host_id, true).await
+    connect_session(state, app, host_id, true, by_user).await
 }
 
 async fn connect_session(
@@ -911,6 +1110,7 @@ async fn connect_session(
     app: AppHandle,
     host_id: i64,
     files_only: bool,
+    by_user: Option<bool>,
 ) -> Result<ConnectResponse, String> {
     let host = load_host(&state.db, host_id).await?;
     let auth_material = resolve_auth(&host, &state.db, &state.master).await?;
@@ -920,7 +1120,11 @@ async fn connect_session(
     let handle = SessionHandle {
         host_id,
         files_only,
+        background: by_user.is_none(),
         status: SessionStatus::Connecting,
+        address: format!("{}:{}", host.hostname, host.port),
+        user: host.username.clone(),
+        login: None,
         cmd_tx,
     };
     state.ssh.insert(session_id, handle).await;
@@ -932,7 +1136,8 @@ async fn connect_session(
     let db_clone = state.db.clone();
 
     // Connection log: record start
-    let _ = crate::connection_log::start(&db_clone, host_id, session_id).await;
+    let by_person = by_user.unwrap_or(false);
+    let _ = crate::connection_log::start(&db_clone, host_id, session_id, by_person).await;
 
     tokio::spawn(async move {
         let result = run_session(
@@ -979,6 +1184,104 @@ async fn connect_session(
     Ok(ConnectResponse { session_id })
 }
 
+/// Окну: у хоста изменились сведения, которые не вводит человек.
+pub const HOST_META_EVENT: &str = "host://meta";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostMetaEvent {
+    host_id: i64,
+    /// ISO-строка UTC.
+    last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Значение из `host_meta::OS_IDS` или `null`.
+    os_id: Option<String>,
+}
+
+/// Текущие значения хоста для события; `None` — хоста уже нет.
+async fn host_meta_event(db: &SqlitePool, host_id: i64) -> Option<HostMetaEvent> {
+    let (last, os): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+        sqlx::query_as("SELECT last_connected_at, os_id FROM hosts WHERE id = ?1")
+            .bind(host_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()?;
+    Some(HostMetaEvent {
+        host_id,
+        last_connected_at: last,
+        os_id: os.as_deref().and_then(crate::host_meta::clean_os).map(str::to_string),
+    })
+}
+
+/// После успешного входа (терминал или файлы): записать время и узнать ОС.
+///
+/// Время идёт сразу и только для входа человека, а не агента.
+/// ОС читается отдельным exec-каналом уже открытого
+/// соединения — не терминалом человека и не записью сеанса, без нового
+/// подключения и без вопросов; сбой молчаливый (в журнал, не человеку). Команда
+/// постоянная, ответ ограничен по размеру и времени, и в базу попадает только
+/// значение из закрытого списка.
+fn spawn_host_meta(
+    app: AppHandle,
+    db: SqlitePool,
+    host_id: i64,
+    session_id: Uuid,
+    session: Arc<tokio::sync::RwLock<Handle<ClientHandler>>>,
+) {
+    tokio::spawn(async move {
+        // Запись времени не ждёт ОС и идёт мимо журнала синхронизации
+        // (колонка не в списке триггера).
+        match crate::connection_log::touch_host(&db, session_id).await {
+            Ok(true) => {
+                if let Some(event) = host_meta_event(&db, host_id).await {
+                    let _ = app.emit(HOST_META_EVENT, event);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => warn!(target: "ssh", "время подключения не записалось: {e}"),
+        }
+
+        let limit = crate::ssh::session::ExecLimit::Collect(Duration::from_secs(5));
+        let result = {
+            let handle = session.read().await;
+            run_exec(&*handle, crate::host_meta::OS_PROBE, limit).await
+        };
+        let output = match result {
+            Ok(r) => r.stdout,
+            Err(e) => {
+                info!(target: "ssh", "ОС хоста не определена: {e}");
+                return;
+            }
+        };
+        let os = crate::host_meta::parse_os(&output);
+        match sqlx::query("UPDATE hosts SET os_id = ?2 WHERE id = ?1 AND os_id IS NOT ?2")
+            .bind(host_id)
+            .bind(os)
+            .execute(&db)
+            .await
+        {
+            Ok(done) if done.rows_affected() > 0 => {
+                if let Some(event) = host_meta_event(&db, host_id).await {
+                    let _ = app.emit(HOST_META_EVENT, event);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => warn!(target: "ssh", "ОС хоста не записалась: {e}"),
+        }
+    });
+}
+
+/// Связать файл записи со строкой истории этой сессии. Сбой не мешает записи:
+/// файл остаётся, и окно найдёт его по имени как «без истории».
+async fn link_recording(db: &SqlitePool, session_id: Uuid, path: &std::path::Path) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return;
+    };
+    if let Err(e) = crate::connection_log::link_recording(db, session_id, &name).await {
+        warn!(target: "recording", "session {session_id}: запись не связана с историей: {e}");
+    }
+}
+
 /// Начать запись сессии: собрать имя файла и открыть рекордер (#144).
 async fn start_recording(
     host: &Host,
@@ -1005,19 +1308,100 @@ async fn start_recording(
     })
 }
 
+/// Событие записи: окно держит кнопку и список в ногу с ядром, даже когда
+/// запись начало ядро (автозапись), а не кнопка.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingEvent {
+    session_id: Uuid,
+    /// Идёт ли запись после этого события.
+    active: bool,
+    path: Option<String>,
+    /// Имя файла (для проигрывателя).
+    name: Option<String>,
+    /// `auto` — начало ядро; `manual` — кнопка (начало или остановка);
+    /// `session_closed` — сессия кончилась и запись закрыта вместе с ней;
+    /// `limit` — файл достиг предела размера; `failed` — запись не началась или
+    /// оборвалась из-за ошибки диска.
+    reason: &'static str,
+}
+
+fn emit_recording(
+    app: &AppHandle,
+    session_id: Uuid,
+    path: Option<&std::path::Path>,
+    reason: &'static str,
+) {
+    let event = RecordingEvent {
+        session_id,
+        active: reason != "session_closed" && path.is_some(),
+        path: path.map(|p| p.to_string_lossy().to_string()),
+        name: path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
+        reason,
+    };
+    if let Err(e) = app.emit(RECORDING_EVENT, &event) {
+        warn!(target: "recording", "session {session_id}: событие записи не доставлено: {e}");
+    }
+}
+
+/// Нужна ли запись этой сессии: у сервера «всегда»/«никогда», иначе общая
+/// настройка `recordings.auto` (по умолчанию выключена).
+async fn record_wanted(db: &SqlitePool, host: &Host) -> bool {
+    match host.record_mode.as_str() {
+        "always" => true,
+        "never" => false,
+        _ => sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = 'recordings.auto'")
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true"),
+    }
+}
+
 /// Записать кусок вывода, если запись включена.
 ///
 /// Ошибка записи не должна ронять сессию: диск мог кончиться, а терминал
 /// пользователю нужен. Поэтому только предупреждение в лог.
 async fn record_chunk(
     recorder: &mut Option<crate::recording::Recorder>,
+    app: &AppHandle,
     session_id: Uuid,
     data: &[u8],
 ) {
-    if let Some(rec) = recorder.as_mut() {
-        if let Err(e) = rec.write_output(data).await {
-            warn!(target: "recording", "session {session_id}: сбой записи: {e}");
+    let Some(rec) = recorder.as_mut() else { return };
+    // Первая же ошибка или предел размера закрывают запись и говорят об этом
+    // окну: иначе точка на вкладке горит, а в файл ничего не идёт, и
+    // предупреждение в журнале повторялось бы на каждый кусок.
+    let end = match rec.write_output(data).await {
+        Err(e) => {
+            warn!(target: "recording", "session {session_id}: сбой записи, запись закрыта: {e}");
+            Some("failed")
         }
+        Ok(()) if rec.limit_reached() => {
+            warn!(target: "recording", "session {session_id}: файл записи достиг предела размера");
+            Some("limit")
+        }
+        Ok(()) => None,
+    };
+    if let Some(reason) = end {
+        close_recorder(recorder, app, session_id, reason).await;
+    }
+}
+
+/// Закрыть запись по причине (`failed`, `limit`) и сказать окну.
+async fn close_recorder(
+    recorder: &mut Option<crate::recording::Recorder>,
+    app: &AppHandle,
+    session_id: Uuid,
+    reason: &'static str,
+) {
+    if let Some(rec) = recorder.take() {
+        crate::recording::set_session_file(session_id, None);
+        if let Err(e) = rec.finish().await {
+            warn!(target: "recording", "session {session_id}: не удалось закрыть запись: {e}");
+        }
+        emit_recording(app, session_id, None, reason);
     }
 }
 
@@ -1154,12 +1538,12 @@ async fn run_session(
         None
     };
 
-    let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: keep_alive_interval,
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = keep_alive_interval;
+    config.keepalive_max = 3;
+    config.preferred = crate::ssh::algorithms::preferred();
+    let config = Arc::new(config);
 
     // Цепочка подключения: [дальний jump, ..., ближний jump, целевой хост] (#151).
     // Без jump-хостов в ней ровно один элемент — обычное прямое подключение.
@@ -1181,6 +1565,7 @@ async fn run_session(
     // через их каналы, и если уронить хендл — оборвётся и целевая сессия.
     let mut jump_handles: Vec<Handle<ClientHandler>> = Vec::with_capacity(hops - 1);
     let mut target_session: Option<Handle<ClientHandler>> = None;
+    let agent_requested = Arc::new(AtomicBool::new(false));
 
     for (index, hop) in chain.iter().enumerate() {
         let is_target = index + 1 == hops;
@@ -1191,6 +1576,10 @@ async fn run_session(
             app: app.clone(),
             manager: manager.clone(),
             forwards: forwards.clone(),
+            allowed: AllowedChannels {
+                is_target,
+                agent_requested: agent_requested.clone(),
+            },
         };
 
         let mut hop_session: Handle<ClientHandler> = if index == 0 {
@@ -1242,7 +1631,12 @@ async fn run_session(
         } else {
             resolve_auth(hop, &db, &master_keys).await?
         };
-        authenticate_hop(&mut hop_session, hop, material, &app, &manager, session_id).await?;
+        let method =
+            authenticate_hop(&mut hop_session, hop, material, &app, &manager, session_id).await?;
+        if is_target {
+            // Чем вошли на целевой сервер, знает только ядро (#321, К2).
+            manager.set_login(session_id, method).await;
+        }
         info!(
             target: "ssh",
             "session {session_id}: auth на {} ok", host_address_label(hop)
@@ -1276,8 +1670,7 @@ async fn run_session(
             .await
             .map_err(|e| format!("channel open failed: {e}"))?;
 
-        chan
-            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+        chan.request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
             .await
             .map_err(|e| format!("request pty failed: {e}"))?;
 
@@ -1299,18 +1692,22 @@ async fn run_session(
             );
         }
         if forward_agent {
+            // До запроса: сервер может открыть канал сразу в ответ.
+            agent_requested.store(true, Ordering::SeqCst);
             match chan.agent_forward(false).await {
-                Ok(()) => info!(target: "ssh.agent", "session {session_id}: запрошен проброс агента"),
+                Ok(()) => {
+                    info!(target: "ssh.agent", "session {session_id}: запрошен проброс агента")
+                }
                 // Сервер может запрещать проброс (`AllowAgentForwarding no`) — это
                 // не повод не открывать терминал.
                 Err(e) => {
+                    agent_requested.store(false, Ordering::SeqCst);
                     warn!(target: "ssh.agent", "session {session_id}: проброс агента отклонён: {e}")
                 }
             }
         }
 
-        chan
-            .request_shell(false)
+        chan.request_shell(false)
             .await
             .map_err(|e| format!("request shell failed: {e}"))?;
 
@@ -1330,21 +1727,63 @@ async fn run_session(
 
     let mut exit_code: Option<u32> = None;
     let mut disconnect_requested = false;
+    // Оболочка или канал закрылись сами (пришли `Eof`/`Close` или код выхода).
+    let mut shell_ended = false;
     // Запись сессии (#144). Размер PTY держим актуальным: он попадает
     // в заголовок записи, и с неверным размером плеер нарисует кашу.
     let mut recorder: Option<crate::recording::Recorder> = None;
+    let mut cwd_scanner = crate::ssh::osc7::Osc7Scanner::default();
     let mut pty_cols: u32 = 80;
     let mut pty_rows: u32 = 24;
+
+    // Автозапись: общая настройка или режим сервера. Сбой не мешает сессии.
+    if !files_only && record_wanted(&db, &host).await {
+        match start_recording(&host, session_id, pty_cols, pty_rows).await {
+            Ok(rec) => {
+                crate::recording::set_session_file(session_id, Some(rec.path()));
+                link_recording(&db, session_id, rec.path()).await;
+                info!(target: "recording", "session {session_id}: автозапись в {}", rec.path().display());
+                emit_recording(&app, session_id, Some(rec.path()), "auto");
+                recorder = Some(rec);
+            }
+            Err(e) => {
+                warn!(target: "recording", "session {session_id}: автозапись не началась: {e}");
+                emit_recording(&app, session_id, None, "failed");
+            }
+        }
+    }
+    // Сброс записи на диск по таймеру: событие не ждёт 8 КБ или закрытия.
+    let mut record_flush = tokio::time::interval(crate::recording::FLUSH_EVERY);
 
     // Запросы, которые ждут ответа сервера (замер задержки, SFTP, команды
     // агента, пробросы), идут отдельными задачами. Раньше цикл ждал их сам, и
     // на плохой сети каждый замер задержки на секунды останавливал всё
     // остальное: ввод, вывод и закрытие вкладки.
     //
-    // RwLock только потому, что `tcpip_forward` берёт `&mut self`; остальным
-    // хватает чтения, и они идут параллельно.
+    // RwLock остался от russh 0.52, где `tcpip_forward` брал `&mut self`. Всем
+    // хватает чтения, и запросы идут параллельно.
     let session = Arc::new(tokio::sync::RwLock::new(session));
+    if let Err(e) = crate::connection_log::connected(&db, session_id).await {
+        warn!(target: "ssh", "вход не отмечен в истории: {e}");
+    }
+    // Вход состоялся: помечаем хост и тихо узнаём ОС (не мешая сессии).
+    spawn_host_meta(app.clone(), db.clone(), host.id, session_id, session.clone());
+    // Сверка со снимком («Следы»): в фоне, тихо; выключатель и частота внутри.
+    {
+        let (app, host_id) = (app.clone(), host.id);
+        tokio::spawn(async move {
+            // Пусть цикл сессии уже слушает команды, когда канал откроется.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            crate::commands::traces::auto_check(app.clone(), session_id, host_id).await;
+            // Следом — сверка с лентой угроз: свой выключатель и раз в сутки.
+            crate::commands::feed::auto_check(app, session_id, host_id).await;
+        });
+    }
     let mut requests = tokio::task::JoinSet::new();
+    // У соединения «только для файлов» канала нет, и обрыв иначе не заметить
+    // вовсе: проверяем сами. Закрылась связь — выходим с причиной «обрыв», и
+    // панели файлов переподключаются (#134).
+    let mut liveness = tokio::time::interval(Duration::from_secs(3));
 
     loop {
         tokio::select! {
@@ -1375,6 +1814,9 @@ async fn run_session(
                             match start_recording(&host, session_id, pty_cols, pty_rows).await {
                                 Ok(rec) => {
                                     let path = rec.path().to_string_lossy().to_string();
+                                    crate::recording::set_session_file(session_id, Some(rec.path()));
+                                    link_recording(&db, session_id, rec.path()).await;
+                                    emit_recording(&app, session_id, Some(rec.path()), "manual");
                                     recorder = Some(rec);
                                     info!(target: "recording", "session {session_id}: запись в {path}");
                                     Ok(path)
@@ -1386,11 +1828,16 @@ async fn run_session(
                     }
                     Some(SessionCmd::StopRecording { responder }) => {
                         let result = match recorder.take() {
-                            Some(rec) => rec
-                                .finish()
-                                .await
-                                .map(|p| p.to_string_lossy().to_string())
-                                .map_err(|e| format!("не удалось закрыть запись: {e}")),
+                            Some(rec) => {
+                                crate::recording::set_session_file(session_id, None);
+                                let closed = rec
+                                    .finish()
+                                    .await
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .map_err(|e| format!("не удалось закрыть запись: {e}"));
+                                emit_recording(&app, session_id, None, "manual");
+                                closed
+                            }
                             None => Err("запись не велась".to_string()),
                         };
                         if let Ok(path) = &result {
@@ -1447,6 +1894,23 @@ async fn run_session(
                             let _ = responder.send(result);
                         });
                     }
+                    Some(SessionCmd::ExecScript {
+                        command,
+                        stdin,
+                        limit,
+                        responder,
+                    }) => {
+                        let session = session.clone();
+                        requests.spawn(async move {
+                            let result =
+                                run_exec_in(&*session.read().await, &command, Some(&stdin[..]), limit)
+                                    .await;
+                            if let Err(e) = &result {
+                                warn!(target: "ssh.exec", "session {session_id}: {e}");
+                            }
+                            let _ = responder.send(result);
+                        });
+                    }
                     Some(SessionCmd::OpenDirectTcpip { host, port, originator_host, originator_port, responder }) => {
                         let session = session.clone();
                         requests.spawn(async move {
@@ -1468,7 +1932,7 @@ async fn run_session(
                         let session = session.clone();
                         requests.spawn(async move {
                             let result = session
-                                .write()
+                                .read()
                                 .await
                                 .tcpip_forward(address.clone(), port)
                                 .await
@@ -1505,21 +1969,54 @@ async fn run_session(
             } => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
-                        record_chunk(&mut recorder, session_id, &data).await;
+                        record_chunk(&mut recorder, &app, session_id, &data).await;
                         emit_data(&app, session_id, data.to_vec());
+                        for path in cwd_scanner.feed(&data) {
+                            emit_cwd(&app, session_id, &path);
+                        }
                     }
                     Some(ChannelMsg::ExtendedData { data, ext: _ }) => {
-                        record_chunk(&mut recorder, session_id, &data).await;
+                        record_chunk(&mut recorder, &app, session_id, &data).await;
                         emit_data(&app, session_id, data.to_vec());
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         exit_code = Some(exit_status);
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                        shell_ended = true;
                         break;
                     }
                     Some(_) => {}
                     None => break,
+                }
+            }
+
+            _ = liveness.tick() => {
+                // `try_read`, не `read`: замок на запись держит запрос обратного
+                // проброса, пока ждёт сервер, и при молча умершей связи цикл
+                // встал бы вместе с ним — закрытие зависело бы от сети. Занят —
+                // пропускаем тик.
+                if session.try_read().is_ok_and(|s| s.is_closed()) {
+                    warn!(target: "ssh", "session {session_id}: связь закрылась");
+                    break;
+                }
+            }
+
+            _ = record_flush.tick() => {
+                // Ошибка сброса (на тихой вкладке нехватка места всплывает именно
+                // здесь) закрывает запись и говорит окну, как и ошибка записи.
+                let flush_failed = match recorder.as_mut() {
+                    Some(rec) => match rec.flush_if_dirty().await {
+                        Ok(()) => false,
+                        Err(e) => {
+                            warn!(target: "recording", "session {session_id}: сброс записи не удался, запись закрыта: {e}");
+                            true
+                        }
+                    },
+                    None => false,
+                };
+                if flush_failed {
+                    close_recorder(&mut recorder, &app, session_id, "failed").await;
                 }
             }
 
@@ -1534,7 +2031,10 @@ async fn run_session(
     // Сессия закончилась — закрываем запись, иначе на диске останется
     // файл без дописанного хвоста буфера.
     if let Some(rec) = recorder.take() {
-        match rec.finish().await {
+        crate::recording::set_session_file(session_id, None);
+        let result = rec.finish().await;
+        emit_recording(&app, session_id, None, "session_closed");
+        match result {
             Ok(path) => {
                 info!(target: "recording", "session {session_id}: запись закрыта при выходе: {}", path.display())
             }
@@ -1562,12 +2062,24 @@ async fn run_session(
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
         };
-        if tokio::time::timeout(DISCONNECT_GRACE, goodbye).await.is_err() {
+        if tokio::time::timeout(DISCONNECT_GRACE, goodbye)
+            .await
+            .is_err()
+        {
             warn!(target: "ssh", "session {session_id}: сервер не ответил на прощание, соединение закрыто без него");
         }
     }
 
-    emit_status(&app, session_id, SessionStatus::Closed, None);
+    // Без явного `Close`/`Eof` канал, оборвавшийся вместе со связью, не
+    // считается завершением оболочки; код выхода — считается.
+    let reason = if disconnect_requested {
+        CloseReason::Person
+    } else if shell_ended || exit_code.is_some() {
+        CloseReason::Shell
+    } else {
+        CloseReason::Lost
+    };
+    emit_status_with(&app, session_id, SessionStatus::Closed, None, Some(reason));
     manager.set_status(session_id, SessionStatus::Closed).await;
     Ok(exit_code)
 }
@@ -1643,50 +2155,53 @@ pub async fn ssh_active_sessions(
 // TOFU accept/reject (#046)
 // ────────────────────────────────────────────────────────────────────
 
+/// Ответ на вопрос о ключе без вопроса с таким номером: другой номер или
+/// уже снят. Окну в обоих случаях делать одно — убрать карточку.
+fn prompt_not_waiting(session_id: Uuid) -> String {
+    crate::errors::invalid(
+        "ssh",
+        format!("запрос ключа для сессии {session_id} не ждёт этого ответа"),
+        crate::errors::codes::HOST_KEY_PROMPT_NOT_WAITING,
+    )
+}
+
 #[tauri::command]
 pub async fn ssh_accept_host_key(
     state: State<'_, AppState>,
     session_id: Uuid,
+    prompt_id: Uuid,
 ) -> Result<(), String> {
-    let prompt = state.ssh.take_prompt(session_id).await.ok_or_else(|| {
-        crate::errors::opaque(
-            "ssh",
-            format!("нет ожидающего запроса ключа для сессии {session_id}"),
-        )
-    })?;
-
-    // Сохраняем fingerprint в БД до отправки ответа — если accept'ом UI
-    // подтверждает доверие, fingerprint должен оказаться в known_hosts.
-    known_hosts::accept(
-        &state.db,
-        &prompt.hostname,
-        &prompt.key_type,
-        &prompt.fingerprint,
-    )
-    .await
-    .map_err(map_err)?;
-
-    if prompt.responder.send(true).is_err() {
-        warn!(target: "ssh.tofu", "responder dropped before accept reached handler");
-    }
-    Ok(())
+    // Сверка номера, запись ключа, снятие запроса и ответ сессии — под одним
+    // замком очереди. Сбой записи оставляет вопрос ждать: окно покажет ошибку,
+    // человек повторит или отключится. Fingerprint попадает в known_hosts до
+    // ответа сессии: accept подтверждает доверие.
+    let db = state.db.clone();
+    let found = state
+        .ssh
+        .answer_prompt(session_id, prompt_id, |p| async move {
+            known_hosts::accept(&db, &p.hostname, &p.key_type, &p.fingerprint)
+                .await
+                .map(|_| true)
+        })
+        .await
+        .map_err(map_err)?;
+    if found { Ok(()) } else { Err(prompt_not_waiting(session_id)) }
 }
 
 #[tauri::command]
 pub async fn ssh_reject_host_key(
     state: State<'_, AppState>,
     session_id: Uuid,
+    prompt_id: Uuid,
 ) -> Result<(), String> {
-    let prompt = state.ssh.take_prompt(session_id).await.ok_or_else(|| {
-        crate::errors::opaque(
-            "ssh",
-            format!("нет ожидающего запроса ключа для сессии {session_id}"),
-        )
-    })?;
-    if prompt.responder.send(false).is_err() {
-        warn!(target: "ssh.tofu", "responder dropped before reject reached handler");
-    }
-    Ok(())
+    let found = state
+        .ssh
+        .answer_prompt::<std::convert::Infallible, _, _>(session_id, prompt_id, |_| async {
+            Ok(false)
+        })
+        .await
+        .unwrap_or(false);
+    if found { Ok(()) } else { Err(prompt_not_waiting(session_id)) }
 }
 
 /// Ответить на запрос интерактивной аутентификации (#153).
@@ -1846,6 +2361,34 @@ mod tests {
     use crate::db::models::{Host, Identity};
     use sqlx::sqlite::SqlitePoolOptions;
 
+    /// Канал к агенту — только целевому серверу и только после нашего запроса.
+    #[test]
+    fn agent_channel_needs_our_request_and_the_target() {
+        let requested = Arc::new(AtomicBool::new(false));
+        let server = |is_target| AllowedChannels {
+            is_target,
+            agent_requested: requested.clone(),
+        };
+        let (hop, target) = (server(false), server(true));
+        assert!(!target.agent(), "проброс не запрашивали");
+        assert!(!hop.agent());
+
+        requested.store(true, Ordering::SeqCst);
+        assert!(target.agent());
+        assert!(!hop.agent(), "запрос к целевому не открывает агента промежуточному");
+    }
+
+    /// Проброшенный порт открыт целевому серверу, а не всей цепочке.
+    #[test]
+    fn a_jump_server_cannot_use_a_forwarded_port() {
+        let server = |is_target| AllowedChannels {
+            is_target,
+            agent_requested: Arc::default(),
+        };
+        assert!(server(true).forwarded_port());
+        assert!(!server(false).forwarded_port());
+    }
+
     /// Свежая база со всеми миграциями — та же схема, что у пользователя.
     async fn fresh_db() -> sqlx::SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -1877,7 +2420,10 @@ mod tests {
         .await
         .expect("вставка");
         let host = load_host(&pool, id).await.expect("загрузка");
-        assert_eq!((host.hostname.as_str(), host.username.as_str()), ("1.1.1.1", "root"));
+        assert_eq!(
+            (host.hostname.as_str(), host.username.as_str()),
+            ("1.1.1.1", "root")
+        );
         assert_eq!(host_address_label(&host), "1.1.1.1:22");
     }
 
@@ -1911,7 +2457,8 @@ mod tests {
         assert!(!agent_reachable("/нет/такого/agent.sock").await);
         #[cfg(unix)]
         {
-            let path = std::env::temp_dir().join(format!("darwaza-agent-{}.sock", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("darwaza-agent-{}.sock", std::process::id()));
             std::fs::remove_file(&path).ok();
             // Файл сокета есть, а слушателя нет — агент завершился.
             let dead = tokio::net::UnixListener::bind(&path).unwrap();
@@ -1962,7 +2509,10 @@ mod exec_timeout_live_tests {
     impl client::Handler for AcceptAnyKey {
         type Error = russh::Error;
 
-        async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
+        async fn check_server_key(
+            &mut self,
+            _key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
             // Отпечаток проверяется в другом месте (#046); здесь важно время.
             Ok(true)
         }
@@ -2018,6 +2568,44 @@ mod exec_timeout_live_tests {
         .await
         .expect("с длинным пределом та же команда обязана дойти до конца");
         assert_eq!(result.exit_code, Some(0));
+    }
+
+    /// Дойдя до предела вывода, команда не дочитывается до срока: канал
+    /// закрывается сразу, вывод помечен обрезанным.
+    #[tokio::test]
+    #[ignore = "требует локальный sshd на 2222 — scripts/live-sshd.sh"]
+    async fn output_over_the_limit_closes_the_channel() {
+        let session = connect_live().await;
+        let started = std::time::Instant::now();
+        let result = run_exec(
+            &session,
+            "head -c 700000 /dev/zero; sleep 25",
+            ExecLimit::Fail(std::time::Duration::from_secs(20)),
+        )
+        .await
+        .expect("обрезанный вывод — не ошибка");
+        assert!(result.truncated);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "ждали срок вместо закрытия канала"
+        );
+    }
+
+    /// Шаг подтверждённого плана с выводом больше предела доходит до конца и
+    /// возвращает код 0: канал не закрывается (ревью cyber Б1).
+    #[tokio::test]
+    #[ignore = "требует локальный sshd на 2222 — scripts/live-sshd.sh"]
+    async fn a_plan_step_with_big_output_runs_to_the_end() {
+        let session = connect_live().await;
+        let result = run_exec(
+            &session,
+            "head -c 700000 /dev/zero; sleep 1; echo done",
+            ExecLimit::Step(std::time::Duration::from_secs(20)),
+        )
+        .await
+        .expect("шаг плана не должен падать");
+        assert!(result.truncated);
+        assert_eq!(result.exit_code, Some(0), "шаг оборван посреди работы");
     }
 
     /// Наблюдение за выводом отдаёт собранное, а не ошибку (#218).

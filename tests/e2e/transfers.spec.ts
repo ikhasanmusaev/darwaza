@@ -50,16 +50,7 @@ function makeHandlers(state: any) {
       { name: "backup.tar", path: "/root/backup.tar", kind: "file", size: 4096 },
     ],
     transfers_download_dir: () => "/home/tester/Downloads",
-    transfer_download: (args: any) => {
-      state.downloads.push(args);
-      return "t-download-1";
-    },
-    transfer_upload: (args: any) => {
-      state.uploads.push(args);
-      return "t-upload-1";
-    },
     // Панель файлов шлёт всё через transfer_tree: файл и папку одинаково.
-    // Сводим к тем же записям, чтобы проверки ниже читались по-прежнему.
     transfer_tree: (args: any) => {
       if (args.source.kind === "local") {
         state.uploads.push({ localPath: args.sourcePath, remoteDir: args.targetDir });

@@ -94,19 +94,6 @@ const ACTS_ON_ITS_OWN: &str = "\
 /// Эти действуют именем целиком, а не расширением.
 const ACTS_BY_NAME: [&str; 2] = ["desktop.ini", "autorun.inf"];
 
-/// Имена устройств Windows: `nul.txt` там — не файл.
-fn is_reserved_on_windows(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        other => {
-            other.len() == 4
-                && (other.starts_with("COM") || other.starts_with("LPT"))
-                && matches!(other.as_bytes()[3], b'1'..=b'9')
-        }
-    }
-}
-
 /// Сколько байт имени оставляем: у файловых систем предел 255, а к имени ещё
 /// могут дописаться `_`, ` (2)` и `.txt`.
 const NAME_BYTES: usize = 230;
@@ -148,7 +135,8 @@ pub fn copy_name(remote_path: &str) -> String {
         name = format!("{}{ext}", &name[..cut]);
     }
 
-    if is_reserved_on_windows(&name) {
+    // Имена устройств Windows (`nul.txt` там — не файл): одно правило с передачей дерева.
+    if crate::transfers::tree::windows_forbids(&name) {
         name = format!("_{name}");
     }
     let lower = name.to_lowercase();

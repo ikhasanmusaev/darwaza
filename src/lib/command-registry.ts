@@ -13,20 +13,31 @@ import {
   RotateCw,
   Keyboard,
   Terminal,
+  Compass,
+  SlidersHorizontal,
 } from "lucide-vue-next";
 import { useHostsStore } from "../stores/hosts";
 import { useIdentitiesStore } from "../stores/identities";
 import { useSessionsStore } from "../stores/sessions";
+import { useRecordingsStore } from "../stores/recordings";
 import { useSnippetsStore } from "../stores/snippets";
 import { useCommandPaletteStore } from "../stores/command-palette";
-import { setLocale } from "../i18n";
+import { i18n, setLocale } from "../i18n";
+import { closeTabs } from "./closeTabs";
+import { shortcutsHelpOpen } from "./shortcutsHelp";
+import { FEATURES } from "./discover";
+import { featureWhere, goToFeature } from "./discoverGo";
 
 export interface CommandItem {
   id: string;
   label: string;
   hint?: string;
   icon: LucideIcon;
-  section: "hosts" | "identities" | "snippets" | "actions";
+  /** У хоста вместо значка — его аватар. */
+  host?: { name: string; avatar: string | null; osId: string | null };
+  /** Слова, по которым пункт находится, хотя на экране их нет. */
+  words?: string;
+  section: "hosts" | "identities" | "snippets" | "actions" | "features";
   run: () => void | Promise<void>;
 }
 
@@ -43,6 +54,7 @@ export function useCommandItems(router: Router): CommandItem[] {
       label: h.name,
       hint: `${h.username}@${h.hostname}:${h.port}`,
       icon: Server,
+      host: { name: h.name, avatar: h.avatar, osId: h.osId },
       section: "hosts" as const,
       run: () => {
         paletteStore.close();
@@ -85,6 +97,22 @@ export function useCommandItems(router: Router): CommandItem[] {
       : [],
   );
 
+  // Возможности и настройки: находятся обычными словами («тема», «запись»,
+  // «файрвол»), выбор открывает экран и подсвечивает место.
+  const t = i18n.global.t;
+  const featureCommands: CommandItem[] = FEATURES.map((feature) => ({
+    id: `feature:${feature.id}`,
+    label: t(`discover.items.${feature.id}.title`),
+    hint: featureWhere(t, feature),
+    words: t(`discover.items.${feature.id}.words`),
+    icon: feature.kind === "setting" ? SlidersHorizontal : Compass,
+    section: "features" as const,
+    run: () => {
+      paletteStore.close();
+      goToFeature(router, feature);
+    },
+  }));
+
   const staticCommands: CommandItem[] = [
     {
       id: "action:new-host",
@@ -126,7 +154,7 @@ export function useCommandItems(router: Router): CommandItem[] {
       section: "actions",
       run: () => {
         paletteStore.close();
-        router.push("/settings/known-hosts");
+        router.push("/known-hosts");
       },
     },
     {
@@ -166,8 +194,9 @@ export function useCommandItems(router: Router): CommandItem[] {
       section: "actions",
       run: () => {
         const id = sessionsStore.activeSessionId;
-        if (id) sessionsStore.close(id);
+        // Сначала палитра: вопрос о вкладке не должен встать под ней.
         paletteStore.close();
+        if (id) void closeTabs([id], () => sessionsStore.close(id));
       },
     },
     {
@@ -177,16 +206,20 @@ export function useCommandItems(router: Router): CommandItem[] {
       section: "actions",
       run: () => {
         const session = sessionsStore.activeSession;
-        if (session) {
-          sessionsStore
-            .open(session.hostId, session.hostLabel)
-            .then(() => {
-              if (sessionsStore.activeSessionId)
-                sessionsStore.close(sessionsStore.activeSessionId);
-            })
-            .catch(() => undefined);
-        }
         paletteStore.close();
+        if (!session) return;
+        const old = session.sessionId;
+        // Открытая вкладка сразу становится активной, поэтому старую закрываем
+        // по её номеру. Не подключились — она остаётся как была.
+        const reconnect = async () => {
+          const fresh = await sessionsStore.open(session.hostId, session.hostLabel);
+          if (session.title) sessionsStore.rename(fresh, session.title);
+          await sessionsStore.close(old);
+          void useRecordingsStore().resumeAfterReconnect(old, fresh);
+        };
+        closeTabs([old], reconnect).catch((e: unknown) =>
+          console.error("[palette] переподключиться не удалось:", e),
+        );
       },
     },
     {
@@ -195,8 +228,8 @@ export function useCommandItems(router: Router): CommandItem[] {
       icon: Keyboard,
       section: "actions",
       run: () => {
-        // TODO: open shortcuts help modal
         paletteStore.close();
+        shortcutsHelpOpen.value = true;
       },
     },
   ];
@@ -208,6 +241,7 @@ export function useCommandItems(router: Router): CommandItem[] {
     ...identityCommands.value,
     ...snippetCommands.value,
     ...staticCommands,
+    ...featureCommands,
   ];
 }
 
@@ -216,7 +250,7 @@ export function fuzzyFilter(items: CommandItem[], query: string): CommandItem[] 
   if (!q) return items;
   const terms = q.split(/\s+/);
   return items.filter((item) => {
-    const text = `${item.label} ${item.hint ?? ""}`.toLowerCase();
+    const text = `${item.label} ${item.hint ?? ""} ${item.words ?? ""}`.toLowerCase();
     return terms.every((t) => text.includes(t));
   });
 }

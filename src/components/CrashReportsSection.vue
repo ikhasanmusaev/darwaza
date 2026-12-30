@@ -1,12 +1,23 @@
 <script setup lang="ts">
 import { ref, onMounted } from "vue";
 import { useI18n } from "vue-i18n";
+import { useRouter } from "vue-router";
 import { Bug, Trash2, Eye, X, Send, Save } from "lucide-vue-next";
 import { crashApi, type CrashReport } from "../api/crash";
 import { errorText } from "../lib/errors";
 
-/** Секция отчётов о сбоях в настройках (#171). */
+/**
+ * Отчёты о сбоях (#171), двумя частями:
+ *
+ * - `setting` — в «Настройках»: только переключатель сбора;
+ * - `list` — на экране «Журналы»: адрес отправки и сами отчёты.
+ *
+ * Список в настройках человек не искал бы: это не настройка, а то, что
+ * приложение накопило.
+ */
+const props = defineProps<{ part: "setting" | "list" }>();
 const { t } = useI18n();
+const router = useRouter();
 
 const enabled = ref(false);
 const reports = ref<CrashReport[]>([]);
@@ -119,7 +130,7 @@ function formatDate(unix: number | null): string {
       <Bug :size="18" class="text-on-surface-muted" />
       <h3 class="text-sm font-medium text-on-surface">{{ t("crash.title") }}</h3>
     </div>
-    <p class="text-xs text-on-surface-faint mb-3">{{ t("crash.description") }}</p>
+    <p v-if="props.part === 'setting'" class="text-xs text-on-surface-faint mb-3">{{ t("crash.description") }}</p>
 
     <div
       v-if="error"
@@ -128,7 +139,7 @@ function formatDate(unix: number | null): string {
       {{ error }}
     </div>
 
-    <label class="flex items-center gap-2 text-sm text-on-surface cursor-pointer mb-3">
+    <label v-if="props.part === 'setting'" class="flex items-center gap-2 text-sm text-on-surface cursor-pointer mb-3">
       <input
         type="checkbox"
         :checked="enabled"
@@ -138,8 +149,18 @@ function formatDate(unix: number | null): string {
       />
       {{ t("crash.enable") }}
     </label>
+    <button
+      v-if="props.part === 'setting'"
+      type="button"
+      data-testid="crash-open-logs"
+      class="text-xs text-on-surface-muted underline underline-offset-2 hover:text-on-surface outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-r6"
+      @click="router.push('/logs')"
+    >
+      {{ t("crash.openLogs", { screen: t("logs.title") }) }}
+    </button>
 
-    <div class="mb-3" data-testid="crash-section-ready">
+    <template v-if="props.part === 'list'">
+    <div class="mt-2 mb-3" data-testid="crash-section-ready">
       <label class="block text-xs text-on-surface-muted mb-1">
         {{ t("crash.endpoint") }}
       </label>
@@ -241,5 +262,6 @@ function formatDate(unix: number | null): string {
         >{{ viewing.text }}</pre
       >
     </div>
+    </template>
   </section>
 </template>

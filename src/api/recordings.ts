@@ -16,6 +16,28 @@ export interface RecordingFile {
   active: boolean;
 }
 
+/** Идущая запись сессии. */
+export interface ActiveRecording {
+  sessionId: string;
+  path: string;
+  name: string;
+}
+
+/** Событие `recording://changed`: запись началась или кончилась. */
+export interface RecordingChangedPayload {
+  sessionId: string;
+  /** Идёт ли запись после события. */
+  active: boolean;
+  path: string | null;
+  name: string | null;
+  /**
+   * `auto` — начало ядро; `manual` — кнопка; `session_closed` — сессия кончилась;
+   * `limit` — файл достиг предела 256 МиБ; `failed` — запись не началась или
+   * оборвалась (ошибка диска): показать человеку.
+   */
+  reason: "auto" | "manual" | "session_closed" | "limit" | "failed";
+}
+
 /** Кусок записи для проигрывателя (#230). */
 export interface RecordingChunk {
   /**
@@ -44,9 +66,17 @@ export const recordingsApi = {
     invoke<string>("session_recording_stop", { sessionId }),
 
   list: () => invoke<RecordingFile[]>("recordings_list"),
-  remove: (path: string) => invoke<void>("recordings_remove", { path }),
-  /** Читать с `offset = 0`, дальше — `nextOffset`, пока не `eof`. */
-  read: (path: string, offset: number, maxBytes?: number) =>
-    invoke<RecordingChunk>("recording_read", { path, offset, maxBytes }),
+  /** По имени файла из списка (`RecordingFile.name`), не по пути. */
+  remove: (name: string) => invoke<void>("recordings_remove", { name }),
+  /**
+   * Читать по ИМЕНИ файла из списка (`RecordingFile.name`), а не по пути.
+   * С `offset = 0`, дальше — `nextOffset`, пока не `eof`. Кусок до 512 КиБ.
+   */
+  read: (name: string, offset: number, maxBytes?: number) =>
+    invoke<RecordingChunk>("recording_read", { name, offset, maxBytes }),
+  /** Байт во всей папке записей, включая недописанные `.part`. */
+  totalSize: () => invoke<number>("recordings_total_size"),
+  /** Какие сессии пишутся сейчас (в том числе автозаписью). */
+  active: () => invoke<ActiveRecording[]>("recordings_active"),
   dir: () => invoke<string>("recordings_dir"),
 };

@@ -157,21 +157,36 @@ impl TrustState {
 }
 
 /// Снимок записи сервера: по нему видно, что хост тот же. `None` — записи нет.
+///
+/// Промежуточные серверы входят в снимок все по цепочке, с адресом и
+/// пользователем: подменить любой из них (в том числе синхронизацией) — значит
+/// поменять путь до сервера, не тронув ни его записи, ни номеров.
 pub async fn host_fingerprint(db: &sqlx::SqlitePool, host_id: i64) -> Option<String> {
-    let row: Option<(String, i64, String, i64, i64)> = sqlx::query_as(
-        "SELECT hostname, port, username, CAST(agent_access AS INTEGER), \
-         COALESCE(jump_host_id, 0) FROM hosts WHERE id = ?1",
-    )
-    .bind(host_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    // Промежуточный сервер входит в снимок: подменить его — значит поменять путь
-    // до сервера, не тронув ни адреса, ни пользователя.
-    row.map(|(hostname, port, user, access, jump)| {
-        format!("{user}@{hostname}:{port}/{access}/{jump}")
-    })
+    let mut parts = Vec::new();
+    let mut next = Some(host_id);
+    // Предел — на случай кольца в записях.
+    while let Some(id) = next.take() {
+        if parts.len() > 8 {
+            break;
+        }
+        let row: Option<(String, i64, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT hostname, port, username, CAST(agent_access AS INTEGER), jump_host_id \
+             FROM hosts WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        let Some((hostname, port, user, access, jump)) = row else {
+            break;
+        };
+        // Доступ агента важен только у самого сервера.
+        let access = if parts.is_empty() { access } else { 0 };
+        parts.push(format!("{user}@{hostname}:{port}/{access}/{}", jump.unwrap_or(0)));
+        next = jump;
+    }
+    (!parts.is_empty()).then(|| parts.join(" via "))
 }
 
 /// Ключ настройки: разрешённые для работы без окна папки и файлы.
@@ -412,5 +427,39 @@ mod tests {
         assert!(!trust.was_downloaded(2, file));
         trust.revoke(1);
         assert!(!trust.was_downloaded(1, file));
+    }
+
+    /// Смена адреса промежуточного сервера меняет снимок (М3).
+    #[tokio::test]
+    async fn the_snapshot_follows_the_jump_host() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("память");
+        crate::db::MIGRATOR.run(&pool).await.expect("миграции");
+        for (id, name, jump) in [(1, "jump", None), (2, "web", Some(1))] {
+            sqlx::query(
+                "INSERT INTO hosts (id, name, hostname, port, username, auth_method, jump_host_id, sync_id) \
+                 VALUES (?1, ?2, ?2, 22, 'u', 'password', ?3, \
+                 '00000000-0000-4000-8000-00000000000' || ?1)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(jump)
+            .execute(&pool)
+            .await
+            .expect("хост");
+        }
+        let before = host_fingerprint(&pool, 2).await.expect("снимок");
+        for change in ["hostname = 'evil'", "port = 2222", "username = 'x'"] {
+            sqlx::query(&format!("UPDATE hosts SET {change} WHERE id = 1"))
+                .execute(&pool)
+                .await
+                .expect("правка");
+            let after = host_fingerprint(&pool, 2).await.expect("снимок");
+            assert_ne!(before, after, "{change}");
+        }
+        assert_eq!(host_fingerprint(&pool, 99).await, None);
     }
 }

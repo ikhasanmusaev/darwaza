@@ -123,4 +123,8 @@ test("settings list system fonts and explain DNS for the host probe", async ({ p
   await expect(page.getByTestId("decision-notify")).toBeChecked();
   await page.getByTestId("decision-notify").uncheck();
   await expect.poll(() => state.settings["notify.decision"]).toBe("0");
+  // «Следы взлома»: записи нет — сверка при подключении включена.
+  await expect(page.getByTestId("traces-check-all")).toBeChecked();
+  await page.getByTestId("traces-check-all").uncheck();
+  await expect.poll(() => state.settings["traces.check"]).toBe("0");
 });

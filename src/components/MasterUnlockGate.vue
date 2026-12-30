@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-vue-next";
 import { useMasterStore } from "../stores/master";
 import { errorText } from "../lib/errors";
 import RecoveryKeyDialog from "./RecoveryKeyDialog.vue";
+import { useGateFlag } from "../lib/gates";
 import GateMark from "./GateMark.vue";
 
 /**
@@ -43,6 +44,7 @@ const newPassword = ref("");
 const newPasswordRepeat = ref("");
 /** Новый ключ взамен использованного — показывается один раз. */
 const replacementKey = ref<string | null>(null);
+useGateFlag("unlock", () => store.needsUnlock() || replacementKey.value !== null);
 
 const canRecover = computed(
   () =>
@@ -107,7 +109,7 @@ async function submit() {
   >
     <div class="w-full max-w-sm bg-surface-card border border-edge rounded-r12 shadow-e2 p-6">
       <div class="flex items-center gap-2 mb-2 text-on-surface">
-        <GateMark :size="24" class="text-accent" />
+        <GateMark :size="21" />
         <h1 class="text-dialog-title">{{ t("master.unlockTitle") }}</h1>
       </div>
       <p class="text-xs text-on-surface-muted mb-4">

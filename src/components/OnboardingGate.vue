@@ -7,6 +7,7 @@ import { useMasterStore } from "../stores/master";
 import { useSyncStore } from "../stores/sync";
 import { errorText } from "../lib/errors";
 import { setLocale, type Locale } from "../i18n";
+import { useGateFlag } from "../lib/gates";
 import GateMark from "./GateMark.vue";
 import RecoveryKeyDialog from "./RecoveryKeyDialog.vue";
 
@@ -14,6 +15,7 @@ const { t, locale } = useI18n();
 const masterStore = useMasterStore();
 const syncStore = useSyncStore();
 const needed = ref(false);
+useGateFlag("onboarding", () => needed.value);
 const step = ref<"choice" | "account" | "master">("choice");
 const email = ref("");
 const password = ref("");
@@ -90,7 +92,7 @@ async function finish() {
   >
     <div class="w-full max-w-xl bg-surface-card border border-edge rounded-r12 shadow-e2 p-8">
       <div class="flex items-center gap-3">
-        <GateMark :size="32" class="text-accent" />
+        <GateMark :size="35" />
         <div>
           <h1 class="text-display text-on-surface">{{ t("app.title") }}</h1>
           <p class="text-body text-on-surface-muted">{{ t("onboarding.subtitle") }}</p>

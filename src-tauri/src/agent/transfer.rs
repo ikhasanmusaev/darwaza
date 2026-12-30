@@ -110,6 +110,41 @@ pub async fn remote_kind(
     }
 }
 
+/// Настоящий путь на сервере: ссылки и `..` раскрыты.
+///
+/// Читать надо именно по нему: проверенное имя ничего не говорит о файле, если
+/// это ссылка на другой.
+pub async fn real_path(sftp: &SftpSession, path: &str) -> Result<String, String> {
+    let real = sftp
+        .canonicalize(path.to_string())
+        .await
+        .map_err(|e| format!("{path}: {e}"))?;
+    // Некоторые серверы отвечают на realpath тем же путём, не раскрыв ссылку.
+    match sftp.symlink_metadata(real.clone()).await {
+        Ok(meta) if meta.file_type() == FileType::Symlink => Err(format!(
+            "{path}: это ссылка, а сервер не сообщает, куда она ведёт; назовите сам файл"
+        )),
+        _ => Ok(real),
+    }
+}
+
+/// Сколько байт с начала файла смотреть, прежде чем отдать его целиком.
+const HEAD_LIMIT: u64 = 64 * 1024;
+
+/// Начало файла: по нему узнаём закрытый ключ под обычным именем.
+pub async fn head(sftp: &SftpSession, path: &str) -> Result<Vec<u8>, String> {
+    let file = sftp
+        .open(path.to_string())
+        .await
+        .map_err(|e| format!("{path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(HEAD_LIMIT)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok(bytes)
+}
+
 /// Скачать файл с сервера на компьютер.
 ///
 /// Пишется во временный файл рядом с целевым и переименовывается в конце.
@@ -621,6 +656,10 @@ fn secret_file_name(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
         return false;
     };
+    // Один список с сервером; здесь он только строже.
+    if super::secrets::secret_name(&name).is_some() {
+        return true;
+    }
     if name.starts_with("id_") || name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
         return true;
     }

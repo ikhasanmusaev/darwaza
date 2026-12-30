@@ -30,7 +30,7 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -165,6 +165,16 @@ pub fn create_owner_only_pipe(
             (&mut attributes as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
         )
     }
+}
+
+/// Номер процесса, который подключился к каналу. Зовёт только приложение.
+#[allow(dead_code)]
+pub fn client_process_id(pipe: &impl AsRawHandle) -> io::Result<u32> {
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } == 0 {
+        return Err(last_error("процесс на том конце канала"));
+    }
+    Ok(pid)
 }
 
 /// Создан ли канал процессом текущего пользователя.

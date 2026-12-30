@@ -6,7 +6,7 @@
 //! который и есть рискованная часть.
 
 use russh::keys::PrivateKey;
-use russh::server::{Auth, Config, Handler as ServerHandler, Msg, Server, Session};
+use russh::server::{Auth, ChannelOpenHandle, Config, Handler as ServerHandler, Msg, Server, Session};
 use russh::{client, Channel, MethodKind, MethodSet};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -69,9 +69,11 @@ impl ServerHandler for TestSession {
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 }
 
@@ -81,7 +83,7 @@ impl client::Handler for AcceptAnyKey {
     type Error = russh::Error;
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::ssh_key::PublicKey,
+        _key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -89,22 +91,20 @@ impl client::Handler for AcceptAnyKey {
 
 /// Поднять сервер на свободном порту и вернуть его адрес.
 async fn spawn_server() -> std::net::SocketAddr {
-    // rand_core берём через реэкспорт ssh_key: у него та же версия, что
-    // ожидает russh — отдельная зависимость дала бы конфликт типов.
+    // Генератор берём у russh: отдельная зависимость дала бы конфликт версий.
     let key = PrivateKey::random(
-        &mut russh::keys::ssh_key::rand_core::OsRng,
+        &mut russh::keys::key::safe_rng(),
         russh::keys::Algorithm::Ed25519,
     )
     .expect("host key");
     // Сервер предлагает только интерактивный метод — иначе клиент мог бы
     // проскочить на другой и тест проверял бы не то.
     let methods = MethodSet::from(&[MethodKind::KeyboardInteractive][..]);
-    let config = Arc::new(Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
-        methods,
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut config = Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(30));
+    config.methods = methods;
+    config.keys = vec![key];
+    let config = Arc::new(config);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

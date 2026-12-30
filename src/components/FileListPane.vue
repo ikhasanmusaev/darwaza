@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Folder, File as FileIcon, Link2, Loader2 } from "lucide-vue-next";
+import { Folder, File as FileIcon, Link2, Loader2, Search, X } from "lucide-vue-next";
 import type { FileEntry } from "../stores/files";
 import type { SelectionState } from "../lib/selection";
 import { isPicked, nextSelection } from "../lib/selection";
-import { isMacOS } from "../lib/platform";
+import { isAppMod, isMacOS } from "../lib/platform";
 import { moveKeyboardSelection } from "../lib/fileKeyboard";
+import { matchName, normalizeFilter, type NameParts } from "../lib/fileFilter";
 import { sortFiles, toggleFileSort, type FileSortKey, type FileSortState } from "../lib/fileSort";
 import {
   NO_VALUE,
@@ -19,6 +20,7 @@ import {
   permString,
 } from "../lib/files";
 import FilePathBar from "./FilePathBar.vue";
+import FileBookmarksMenu from "./FileBookmarksMenu.vue";
 import FileSortHeader from "./FileSortHeader.vue";
 
 const props = withDefaults(
@@ -44,8 +46,13 @@ const props = withDefaults(
     dropHover?: boolean;
     added?: string[];
     addedSeq?: number;
+    /**
+     * Чьи закладки папок показывать у пути (#135): id хоста, `null` — этого
+     * компьютера. Не задано — закладок у панели нет.
+     */
+    bookmarksHost?: number | null;
   }>(),
-  { loading: false, loadingText: "", error: null, added: () => [], addedSeq: 0 },
+  { loading: false, loadingText: "", error: null, added: () => [], addedSeq: 0, bookmarksHost: undefined },
 );
 const emit = defineEmits<{
   selectionChange: [state: SelectionState<FileEntry>];
@@ -68,11 +75,60 @@ const sortState = ref<FileSortState>({ key: "name", descending: false });
 const highlighted = ref<Set<string>>(new Set());
 let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
-const visibleEntries = computed(() => {
+/** Всё, что есть в папке с учётом настройки скрытых файлов: «из M» в счётчике. */
+const folderEntries = computed(() => {
   const filtered = props.showHidden
     ? props.entries
     : props.entries.filter((entry) => !isHidden(entry.name));
   return sortFiles(filtered, sortState.value);
+});
+
+/**
+ * Фильтр по имени в открытой папке (#266). Живёт здесь, а не в панели: список
+ * общий для экрана SFTP и панели файлов у терминала.
+ */
+const filter = ref("");
+const filterEl = ref<HTMLInputElement | null>(null);
+const filtering = computed(() => normalizeFilter(filter.value) !== "");
+const visibleEntries = computed(() =>
+  filtering.value ? folderEntries.value.filter((entry) => matchName(entry.name, filter.value)) : folderEntries.value,
+);
+
+/** Имя по кускам для подсветки совпадения; без фильтра — имя целиком. */
+function nameParts(entry: FileEntry): NameParts {
+  return matchName(entry.name, filter.value) ?? { before: entry.name, hit: "", after: "" };
+}
+
+function focusFilter() {
+  filterEl.value?.focus();
+  filterEl.value?.select();
+}
+
+/** Esc: очистить и вернуть фокус в список, чтобы стрелки снова ходили по файлам. */
+function clearFilter() {
+  filter.value = "";
+  listEl.value?.focus();
+}
+
+/** Из поля в список: Enter и стрелка вниз встают на первую найденную запись. */
+function filterToList(event: KeyboardEvent) {
+  const first = visibleEntries.value[0];
+  if (!first) return;
+  event.preventDefault();
+  keyboardCursor.value = first.path;
+  emit("selectionChange", { picked: [first], anchor: first });
+  void focusRow(0);
+}
+
+// Скрытая фильтром запись не должна оставаться выбранной: «Удалить» и
+// «Скопировать» действуют на выбранное, а человек его уже не видит.
+watch(visibleEntries, (entries) => {
+  if (!filtering.value || props.picked.length === 0) return;
+  const shown = new Set(entries.map((entry) => entry.path));
+  const picked = props.picked.filter((entry) => shown.has(entry.path));
+  if (picked.length === props.picked.length) return;
+  const anchor = props.selected && shown.has(props.selected.path) ? props.selected : (picked[0] ?? null);
+  emit("selectionChange", { picked, anchor });
 });
 const hasParent = computed(() => props.path.replace(/\/+$/, "") !== "");
 
@@ -104,7 +160,18 @@ function kindLabel(kind: FileEntry["kind"]): string {
 function getListElement() {
   return listEl.value;
 }
-defineExpose({ getListElement });
+/**
+ * Встать на запись с этим путём: её нашли поиском в подпапках и открыли её
+ * папку. Фильтр снимается, иначе строки может не оказаться на экране.
+ */
+async function revealRow(path: string) {
+  filter.value = "";
+  keyboardCursor.value = path;
+  await nextTick();
+  const index = visibleEntries.value.findIndex((entry) => entry.path === path);
+  if (index >= 0) await focusRow(index);
+}
+defineExpose({ getListElement, revealRow });
 
 function onSort(key: FileSortKey) {
   sortState.value = toggleFileSort(sortState.value, key);
@@ -145,7 +212,15 @@ async function focusRow(index: number) {
 }
 
 function onListKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented) return;
+  // Ctrl+F (⌘F на Mac) и «/» — в поле фильтра.
+  const slash = event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey;
+  if (props.path && (slash || (isAppMod(event) && !event.altKey && event.code === "KeyF"))) {
+    event.preventDefault();
+    focusFilter();
+    return;
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
   const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : null;
   if (step !== null) {
     event.preventDefault();
@@ -193,6 +268,8 @@ watch(
   () => props.path,
   () => {
     keyboardCursor.value = null;
+    // Другая папка — другой список: прежний фильтр к нему не относится.
+    filter.value = "";
   },
 );
 
@@ -238,7 +315,55 @@ watch(
 </script>
 
 <template>
-  <FilePathBar v-if="path" :path="path" :path-test-id="pathTestId" @navigate="emit('navigate', $event)" />
+  <FilePathBar v-if="path" :path="path" :path-test-id="pathTestId" @navigate="emit('navigate', $event)">
+    <FileBookmarksMenu
+      v-if="bookmarksHost !== undefined"
+      :host-id="bookmarksHost"
+      :path="path"
+      :test-id="listTestId"
+      @navigate="emit('navigate', $event)"
+    />
+  </FilePathBar>
+  <div
+    v-if="path"
+    class="flex items-center gap-1.5 px-3 border-b border-edge-subtle text-on-surface-muted"
+    :class="compact ? 'py-0.5' : 'py-1'"
+  >
+    <Search :size="12" class="shrink-0" aria-hidden="true" />
+    <input
+      ref="filterEl"
+      v-model="filter"
+      type="text"
+      spellcheck="false"
+      autocomplete="off"
+      class="flex-1 min-w-0 bg-transparent text-xs text-on-surface placeholder:text-on-surface-muted focus:outline-none"
+      :placeholder="t('files.filterPlaceholder')"
+      :aria-label="t('files.filterPlaceholder')"
+      :data-testid="`${listTestId}-filter`"
+      @keydown.esc.prevent.stop="clearFilter"
+      @keydown.enter="filterToList"
+      @keydown.down="filterToList"
+    />
+    <span
+      v-if="filtering"
+      class="shrink-0 text-[11px] tabular-nums"
+      aria-live="polite"
+      :data-testid="`${listTestId}-filter-count`"
+    >
+      {{ t("files.filterCount", { found: visibleEntries.length, total: folderEntries.length }) }}
+    </span>
+    <button
+      v-if="filter"
+      type="button"
+      class="shrink-0 rounded p-0.5 hover:bg-surface-alt hover:text-on-surface"
+      :title="t('files.filterClear')"
+      :aria-label="t('files.filterClear')"
+      :data-testid="`${listTestId}-filter-clear`"
+      @click="clearFilter"
+    >
+      <X :size="12" />
+    </button>
+  </div>
   <FileSortHeader v-if="path && !table" :state="sortState" :prefix="sortPrefix" :compact="compact" @sort="onSort" />
   <div
     ref="listEl"
@@ -273,7 +398,14 @@ watch(
         <Folder :size="compact ? 14 : 16" class="shrink-0 text-warning" />
         <span>..</span>
       </button>
-      <p v-if="visibleEntries.length === 0 && !hasParent" class="px-3 py-2 text-xs text-on-surface-muted">{{ emptyText }}</p>
+      <p
+        v-if="filtering && visibleEntries.length === 0"
+        class="px-3 py-2 text-xs text-on-surface-muted"
+        :data-testid="`${listTestId}-filter-empty`"
+      >
+        {{ t("files.filterEmpty", { query: filter.trim() }) }}
+      </p>
+      <p v-else-if="visibleEntries.length === 0 && !hasParent" class="px-3 py-2 text-xs text-on-surface-muted">{{ emptyText }}</p>
       <button
         v-for="entry in visibleEntries"
         :key="entry.path"
@@ -301,7 +433,7 @@ watch(
           <span class="flex min-w-0 items-center gap-2">
             <component :is="iconFor(entry.kind)" :size="16" class="shrink-0" :class="entry.kind === 'dir' ? 'text-warning' : ''" />
             <span class="min-w-0">
-              <span class="block truncate" data-file-name>{{ entry.name }}</span>
+              <span class="block truncate" data-file-name>{{ nameParts(entry).before }}<mark v-if="nameParts(entry).hit" class="rounded-sm bg-warning-soft text-on-surface" data-file-match>{{ nameParts(entry).hit }}</mark>{{ nameParts(entry).after }}</span>
               <span class="block font-mono text-[10px] leading-3 text-on-surface-muted" :data-testid="`${entryTestId}-perms`">
                 {{ modeString(entry.kind, entry.permissions) }}
               </span>
@@ -322,7 +454,7 @@ watch(
         </template>
         <template v-else>
           <component :is="iconFor(entry.kind)" :size="14" class="shrink-0" :class="entry.kind === 'dir' ? 'text-warning' : ''" />
-          <span class="truncate" data-file-name>{{ entry.name }}</span>
+          <span class="truncate" data-file-name>{{ nameParts(entry).before }}<mark v-if="nameParts(entry).hit" class="rounded-sm bg-warning-soft text-on-surface" data-file-match>{{ nameParts(entry).hit }}</mark>{{ nameParts(entry).after }}</span>
           <span class="ml-auto shrink-0 w-16 text-right text-on-surface-muted tabular-nums">
             {{ entry.kind === "file" ? formatBytes(entry.size) : "" }}
           </span>

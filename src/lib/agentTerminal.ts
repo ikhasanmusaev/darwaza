@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useSessionsStore } from "../stores/sessions";
 import { useHostsStore } from "../stores/hosts";
+import { quietKeys, reserveTerminal } from "./terminalFocus";
 
 /**
  * Агент открывает человеку вкладку с подготовленной командой (#216).
@@ -8,6 +9,9 @@ import { useHostsStore } from "../stores/hosts";
  * Команда **набирается** в приглашении и не выполняется: Enter нажимает
  * человек. Так агент подаёт то, что ему самому запрещено навсегда — разметку
  * диска, смену ключа сервера, — вместо «сделайте сами».
+ *
+ * Вкладка появляется рядом, с пометкой, и вперёд не выходит: человек мог
+ * печатать в другой, и его Enter выполнил бы эту команду.
  */
 const TERMINAL_EVENT = "agent://terminal";
 
@@ -40,6 +44,32 @@ async function waitConnected(sessionId: string): Promise<boolean> {
   return false;
 }
 
+/** Столько тишины в выводе значит, что приглашение с командой уже на экране. */
+const SETTLED_MS = 500;
+/** Дольше клавиши не держим: вывод мог и не начаться, и не кончиться. */
+const SETTLE_LIMIT_MS = 5_000;
+
+/**
+ * Следить за выводом сессии. Возвращает ожидание: после вызова должен прийти
+ * вывод и стихнуть. Сразу после входа оболочка ещё печатает приветствие, и
+ * Enter «чтобы увидеть приглашение» выполнил бы команду, которой на экране нет.
+ */
+async function watchOutput(sessionId: string) {
+  /** Когда печатали в последний раз; 0 — ещё ничего. */
+  let lastAt = 0;
+  const stop = await listen<{ sessionId: string }>("session:data", (event) => {
+    if (event.payload.sessionId === sessionId) lastAt = performance.now();
+  });
+  async function settled(): Promise<void> {
+    const deadline = performance.now() + SETTLE_LIMIT_MS;
+    while (performance.now() < deadline) {
+      if (lastAt > 0 && performance.now() - lastAt >= SETTLED_MS) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  return { settled, stop };
+}
+
 /** Управляющие знаки C0, DEL и C1: любой из них, попав в терминал, уже не буква, а команда оболочке. */
 export function hasControlChars(text: string): boolean {
   // eslint-disable-next-line no-control-regex
@@ -59,22 +89,47 @@ export function subscribeAgentTerminal(): Promise<UnlistenFn> {
 
     let sessionId: string;
     try {
-      sessionId = await sessions.open(hostId, label);
+      sessionId = await sessions.open(hostId, label, true);
     } catch {
       // Не подключились — человек увидит это во вкладке обычным путём.
       return;
     }
 
     if (!command) return;
-    if (!(await waitConnected(sessionId))) return;
-
-    // Без перевода строки и вообще без управляющих символов — в этом весь
-    // смысл: команда набрана, решение за человеком. Ctrl-O в bash исполняет
-    // набранное, Tab запускает дополнение. Backend отвергает такие команды,
-    // так что сюда они дойти не могут, но полагаться на это нельзя: между
-    // ними событие, а не вызов функции. Строку с такими знаками не набираем
-    // вовсе: «почистить» её значило бы набрать не то, что показали агенту.
-    if (hasControlChars(command)) return;
-    await sessions.send(sessionId, new TextEncoder().encode(command)).catch(() => undefined);
+    // Человек мог войти во вкладку раньше: его текст не должен смешаться с
+    // командой, а Enter — выполнить её до того, как она появилась на экране.
+    const release = reserveTerminal(sessionId);
+    try {
+      if (await waitConnected(sessionId)) await typeCommand(sessionId, command);
+    } finally {
+      // Человек уже здесь: Enter, который он нажимает в этот миг, — не ответ на команду.
+      if (sessions.activeSessionId === sessionId) {
+        quietKeys();
+        sessions.agentTabSeen(sessionId);
+      }
+      release();
+    }
   });
+}
+
+/** Набрать команду в приглашении, не выполняя её, и дождаться, пока её станет видно. */
+async function typeCommand(sessionId: string, command: string): Promise<void> {
+  const sessions = useSessionsStore();
+  // Без перевода строки и вообще без управляющих символов — в этом весь
+  // смысл: команда набрана, решение за человеком. Ctrl-O в bash исполняет
+  // набранное, Tab запускает дополнение. Backend отвергает такие команды,
+  // так что сюда они дойти не могут, но полагаться на это нельзя: между
+  // ними событие, а не вызов функции. Строку с такими знаками не набираем
+  // вовсе: «почистить» её значило бы набрать не то, что показали агенту.
+  if (hasControlChars(command)) return;
+  const output = await watchOutput(sessionId);
+  try {
+    await sessions.send(sessionId, new TextEncoder().encode(command));
+    await output.settled();
+  } catch (e) {
+    // Команда не набралась: во вкладке обычное приглашение, человек видит его сам.
+    console.warn("agent command not typed:", e);
+  } finally {
+    output.stop();
+  }
 }

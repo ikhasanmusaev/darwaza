@@ -7,8 +7,21 @@
 use crate::master::MasterStatus;
 use crate::secrets;
 use crate::AppState;
-use tauri::State;
+use tauri::{Emitter, State};
 use tracing::info;
+
+/// Хранилище заперли или открыли: окну не надо опрашивать состояние, чтобы
+/// убрать с экрана то, что нельзя показывать запертым (`{ locked }`).
+pub const MASTER_STATE_EVENT: &str = "master://state";
+
+fn emit_locked(app: &tauri::AppHandle, locked: bool) {
+    if locked {
+        // В памяти лежат живые строки cron и ключей последней сверки «Следов».
+        super::traces::forget_all();
+        super::feed::forget_all();
+    }
+    let _ = app.emit(MASTER_STATE_EVENT, serde_json::json!({ "locked": locked }));
+}
 
 /// Ошибка наружу уходит кодом, причина — в журнал (#177).
 fn map_err<E: std::fmt::Display>(e: E) -> String {
@@ -70,9 +83,11 @@ pub async fn master_unlock(
         .unlock(&state.db, &password, code.as_deref())
         .await
         .map_err(map_err)?;
+    crate::agent::tools::reset_vault_refusal_log();
     // Вход в синхронизацию лежит в хранилище, и прочитать его можно только
     // теперь (#270).
     crate::commands::sync::restore_login(&app, &state).await;
+    emit_locked(&app, false);
     Ok(())
 }
 
@@ -153,8 +168,10 @@ pub async fn master_lock(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.master.lock().await;
+    crate::agent::tools::reset_vault_refusal_log();
     // Заперли хранилище — «доверие на время» кончается вместе с ним (#307).
     super::agent::revoke_all_trust(&app, &state);
+    emit_locked(&app, true);
     Ok(())
 }
 
@@ -198,6 +215,9 @@ pub async fn master_recover(
     recovery_key: String,
     new_password: String,
 ) -> Result<String, String> {
+    // Как при восстановлении синхронизации: пароль меняется, и агент после
+    // этого не должен идти без окна (#307). Снимаем до работы.
+    super::agent::revoke_all_trust(&app, &state);
     let replacement = state
         .master
         .recover(&state.db, &recovery_key, &new_password)

@@ -343,6 +343,50 @@ test.describe("экран SFTP", () => {
     expect(calls).not.toContain("disconnect:files-session-1");
   });
 
+  test("отказ пришёл раньше ответа connect — панель показывает ошибку, а повторный выбор сервера подключается заново", async ({ page }) => {
+    const calls: string[] = [];
+    let refuse = true;
+    await mockTauriInvoke(page, {
+      ...handlers(calls),
+      // Так бывает при отказе соединения на localhost: событие обгоняет ответ.
+      sftp_connect: async (a: any) => {
+        calls.push(`connect:${a.hostId}`);
+        await emitTauriEvent(page, "session:status", {
+          event: "status", sessionId: "files-session-1", status: refuse ? "FAILED" : "CONNECTED", error: refuse ? "errors.sshAuthFailed" : null,
+        });
+        return { sessionId: "files-session-1" };
+      },
+    } as never);
+    await page.goto("/hosts");
+    await openScreen(page);
+    await page.getByTestId("files-source-right").selectOption("host:1");
+    await expect(page.getByTestId("files-error-right")).toBeVisible();
+    await expect(page.getByTestId("files-connecting-right")).toHaveCount(0);
+
+    // Мёртвая сессия не запомнена: второй выбор открывает новое соединение.
+    // Готовность тоже пришла раньше ответа — панель открывается сразу.
+    refuse = false;
+    await page.getByTestId("files-source-right").selectOption("local");
+    await page.getByTestId("files-source-right").selectOption("host:1");
+    await expect(page.getByTestId("files-entry-right")).toHaveCount(2);
+    expect(calls.filter((c) => c === "connect:1")).toHaveLength(2);
+  });
+
+  test("сервер не ответил за три минуты — ожидание кончается ошибкой, соединение закрывается", async ({ page }) => {
+    const calls: string[] = [];
+    await page.clock.install();
+    await mockTauriInvoke(page, handlers(calls));
+    await page.goto("/hosts");
+    await openScreen(page);
+    await page.getByTestId("files-source-right").selectOption("host:1");
+    await expect.poll(() => calls).toContain("connect:1");
+    await expect(page.getByTestId("files-error-right")).toHaveCount(0);
+
+    await page.clock.fastForward(181_000);
+    await expect(page.getByTestId("files-error-right")).toContainText("o‘z vaqtida javob bermadi");
+    await expect.poll(() => calls).toContain("disconnect:files-session-1");
+  });
+
   test("сбой подключения показан в панели", async ({ page }) => {
     const calls: string[] = [];
     await mockTauriInvoke(page, handlers(calls));

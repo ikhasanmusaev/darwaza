@@ -103,4 +103,51 @@ test.describe("S20 — Interactive auth (server-driven)", () => {
     await expect.poll(() => state.cancelled).toEqual(["twofa-session-1"]);
     await expect(page.getByTestId("auth-prompt-dialog")).toHaveCount(0);
   });
+
+  test("второй Enter двойного нажатия не отправляет пустой ответ на следующий запрос", async ({ page }) => {
+    const state = { submitted: [] as string[][], cancelled: [] as string[] };
+    await mockTauriInvoke(page, makeHandlers(state));
+    await connectAndPrompt(page);
+    // Следующий запрос той же сессии уже в очереди.
+    await emitTauriEvent(page, "session:auth_prompt", {
+      sessionId: "twofa-session-1",
+      hostname: "10.0.0.8:22",
+      name: "2FA",
+      instructions: "Ещё один вопрос сервера",
+      prompts: [{ prompt: "Backup code: ", echo: false }],
+    });
+
+    const dialog = page.getByTestId("auth-prompt-dialog");
+    const input = page.getByTestId("auth-prompt-input-0");
+    await expect(dialog).toContainText("Verification code");
+    await input.fill("424242");
+    await expect(page.getByTestId("auth-prompt-submit")).toBeEnabled();
+
+    // Наблюдатель в странице ждёт следующий запрос и сразу жмёт Enter в его
+    // пустом поле — раньше, чем отправка отопрётся.
+    await page.evaluate(() => {
+      (window as any).__secondPromptProbe = (async () => {
+        const dialog = () => document.querySelector('[data-testid="auth-prompt-dialog"]');
+        while (!dialog()?.textContent?.includes("Backup code")) await new Promise((r) => setTimeout(r, 5));
+        const field = document.querySelector<HTMLInputElement>('[data-testid="auth-prompt-input-0"]')!;
+        const button = document.querySelector<HTMLButtonElement>('[data-testid="auth-prompt-submit"]')!;
+        // Кнопка не отключена: и Enter, и щелчок доходят до обработчика.
+        const disabled = button.getAttribute("aria-disabled") === "true" && !button.disabled;
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        button.click();
+        return disabled;
+      })();
+    });
+    await input.press("Enter");
+    await expect.poll(() => state.submitted).toEqual([["424242"]]);
+    expect(await page.evaluate(() => (window as any).__secondPromptProbe as Promise<boolean>)).toBe(true);
+
+    // Второй запрос остался в окне и ждёт настоящего ответа.
+    await expect(dialog).toContainText("Backup code");
+    await input.fill("777000");
+    await page.getByTestId("auth-prompt-submit").click();
+    await expect.poll(() => state.submitted).toEqual([["424242"], ["777000"]]);
+    await expect(dialog).toHaveCount(0);
+    expect(state.cancelled).toEqual([]);
+  });
 });

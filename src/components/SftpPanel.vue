@@ -14,6 +14,7 @@ import {
   Eye,
   EyeOff,
   Copy,
+  SquareTerminal,
   Loader2,
   FilePenLine,
 } from "lucide-vue-next";
@@ -26,6 +27,8 @@ import type { SftpEntry } from "../api/sftp";
 import type { FileEntry } from "../stores/files";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import FileListPane from "./FileListPane.vue";
+import FollowTerminalHint from "./FollowTerminalHint.vue";
+import { useSessionsStore } from "../stores/sessions";
 import { errorText } from "../lib/errors";
 import { writeClipboardText } from "../api/clipboard";
 import type { TreeEndpoint } from "../api/transfers";
@@ -35,6 +38,12 @@ import { planTransfers, type OnConflict } from "../lib/transferPlan";
 import { isPicked, type SelectionState } from "../lib/selection";
 
 const props = defineProps<{ sessionId: string }>();
+
+/** Закладки папок (#135) — по хосту вкладки; у локальной колонки — этого компьютера. */
+const sessions = useSessionsStore();
+const bookmarksHost = computed(
+  () => sessions.sessions.find((tab) => tab.sessionId === props.sessionId)?.hostId,
+);
 const emit = defineEmits<{ close: [] }>();
 
 const { t } = useI18n();
@@ -71,22 +80,6 @@ async function localUp() {
 
 /* ---- Удалённая сторона ---- */
 const remote = computed(() => store.pane(props.sessionId));
-
-/** Фильтр по имени в серверной панели: в папке на тысячу файлов иначе не найти. */
-const filter = ref("");
-watch(
-  () => remote.value.path,
-  () => {
-    filter.value = "";
-  },
-);
-
-const filteredRemote = computed(() => {
-  const needle = filter.value.trim().toLocaleLowerCase();
-  return remote.value.entries.filter(
-    (entry) => !needle || entry.name.toLocaleLowerCase().includes(needle),
-  );
-});
 
 /** Короткая подсказка «путь скопирован» и т. п. — гаснет сама. */
 const note = ref<string | null>(null);
@@ -655,6 +648,7 @@ async function onConfirmLocalDelete() {
           entry-test-id="local-entry"
           list-test-id="local-dropzone"
           path-test-id="local-path"
+          :bookmarks-host="null"
           parent-test-id="local-parent"
           sort-prefix="local"
           :empty-text="t('sftp.empty')"
@@ -779,16 +773,21 @@ async function onConfirmLocalDelete() {
           >
             <component :is="store.showHidden ? Eye : EyeOff" :size="14" />
           </button>
+          <!-- Следовать за папкой терминала (#133): включает человек. -->
+          <button
+            type="button"
+            data-testid="sftp-follow"
+            class="p-1 rounded hover:bg-surface-alt"
+            :class="store.following[props.sessionId] ? 'bg-surface-alt text-accent-text' : 'text-on-surface-muted'"
+            :title="t('sftp.follow')"
+            :aria-label="t('sftp.follow')"
+            :aria-pressed="store.following[props.sessionId] === true"
+            @click="store.setFollow(props.sessionId, !store.following[props.sessionId])"
+          >
+            <SquareTerminal :size="14" />
+          </button>
         </div>
-        <div class="px-2 py-1 border-b border-edge">
-          <input
-            v-model="filter"
-            type="search"
-            data-testid="sftp-filter"
-            class="w-full bg-surface border border-edge rounded px-2 py-0.5 text-xs focus:outline-none focus:border-accent"
-            :placeholder="t('sftp.filter')"
-          />
-        </div>
+        <FollowTerminalHint :session-id="props.sessionId" />
 
         <!-- Инлайн-ввод имени для создания папки / переименования -->
         <div
@@ -825,7 +824,7 @@ async function onConfirmLocalDelete() {
 
         <FileListPane
           ref="remoteZone"
-          :entries="filteredRemote"
+          :entries="remote.entries"
           :path="remote.path"
           :picked="remoteSel.picked"
           :selected="remoteSel.anchor"
@@ -833,9 +832,10 @@ async function onConfirmLocalDelete() {
           entry-test-id="remote-entry"
           list-test-id="remote-dropzone"
           path-test-id="remote-path"
+          :bookmarks-host="bookmarksHost"
           parent-test-id="remote-parent"
           sort-prefix="remote"
-          :empty-text="remote.entries.length === 0 ? t('sftp.empty') : t('sftp.nothingMatches')"
+          :empty-text="t('sftp.empty')"
           :loading="remote.loading"
           :loading-text="t('common.loading')"
           :error="remote.error"
@@ -855,6 +855,17 @@ async function onConfirmLocalDelete() {
           @dragleave="dropTarget = null"
           @drop="onDrop('remote')"
         />
+        <!-- То же, что в панелях файлов: записи с недопустимыми именами ядро
+             не показывает, и молчать о неполном списке нельзя. -->
+        <p
+          v-if="remote.hidden > 0"
+          class="shrink-0 px-2 py-1 border-t border-edge bg-warning-soft text-on-surface text-xs"
+          role="status"
+          data-testid="remote-hidden"
+          :data-count="remote.hidden"
+        >
+          {{ t("files.hiddenEntries", { n: remote.hidden }) }}
+        </p>
       </section>
     </div>
 

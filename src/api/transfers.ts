@@ -42,10 +42,6 @@ export type TreeEndpoint = { kind: "local" } | { kind: "remote"; sessionId: stri
  * событием `transfer:progress`.
  */
 export const transfersApi = {
-  download: (sessionId: string, remotePath: string, targetDir?: string) =>
-    invoke<string>("transfer_download", { sessionId, remotePath, targetDir }),
-  upload: (sessionId: string, localPath: string, remoteDir: string) =>
-    invoke<string>("transfer_upload", { sessionId, localPath, remoteDir }),
   /**
    * Файл или папка целиком: компьютер ↔ сервер и сервер → сервер. Прогресс —
    * по общему размеру дерева.

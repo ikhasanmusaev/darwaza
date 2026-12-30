@@ -14,12 +14,12 @@ export const knownHostsApi = {
   clear: () => invoke<void>("known_hosts_clear"),
 
   /** Подтвердить fingerprint, разблокировать handshake. */
-  acceptHostKey: (sessionId: string) =>
-    invoke<void>("ssh_accept_host_key", { sessionId }),
+  acceptHostKey: (sessionId: string, promptId: string) =>
+    invoke<void>("ssh_accept_host_key", { sessionId, promptId }),
 
   /** Отвергнуть fingerprint — сессия упадёт в FAILED. */
-  rejectHostKey: (sessionId: string) =>
-    invoke<void>("ssh_reject_host_key", { sessionId }),
+  rejectHostKey: (sessionId: string, promptId: string) =>
+    invoke<void>("ssh_reject_host_key", { sessionId, promptId }),
 };
 
 /** Запись из ~/.ssh/known_hosts вместе с тем, что о ней уже известно (#175). */

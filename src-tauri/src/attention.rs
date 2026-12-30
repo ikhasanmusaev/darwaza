@@ -36,7 +36,145 @@ pub const REPLACED_BODY: &str = "Агент заменил программу Da
 /// планах.
 pub async fn binary_replaced(app: &AppHandle) {
     let app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, REPLACED_BODY)).await;
+    let lang = match app.try_state::<crate::AppState>() {
+        Some(state) => crate::notify_text::lang(&state.db).await,
+        None => Default::default(),
+    };
+    let body = lang.texts().replaced;
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, body)).await;
+}
+
+/// Задача из очереди агента (#318) стартовала. Текст постоянный, как у остальных:
+/// ни сервера, ни замысла в уведомлении нет. Окно в фокусе — молчим.
+pub const QUEUE_STARTED_BODY: &str = "Darwaza запустила подтверждённую ранее задачу агента";
+
+pub async fn queue_started(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_focused().unwrap_or(false) {
+        return;
+    }
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return;
+    };
+    if !enabled(&state.db).await {
+        return;
+    }
+    static QUEUE_THROTTLE: std::sync::OnceLock<Throttle> = std::sync::OnceLock::new();
+    if !QUEUE_THROTTLE.get_or_init(Throttle::default).allow(Instant::now()) {
+        return;
+    }
+    let body = crate::notify_text::lang(&state.db).await.texts().started;
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        show(&app, NOTIFICATION_TITLE, body)
+    })
+    .await;
+}
+
+static CI_FAILED_THROTTLE: std::sync::OnceLock<Throttle> = std::sync::OnceLock::new();
+static CI_DONE_THROTTLE: std::sync::OnceLock<Throttle> = std::sync::OnceLock::new();
+
+fn ci_body(t: &'static crate::notify_text::Texts, failed: bool) -> &'static str {
+    if failed {
+        t.ci_failed
+    } else {
+        t.ci_done
+    }
+}
+
+/// Уведомить о законченной сборке (#183). Окно в фокусе — человек и так видит; не
+/// чаще раза в минуту на каждый из двух видов. Выбор «уведомлять ли» (режим
+/// `notify.ci`) сделан раньше, здесь только показ.
+pub async fn ci_finished(app: &AppHandle, failed: bool) {
+    if app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_focused().unwrap_or(false))
+    {
+        return;
+    }
+    let throttle = if failed {
+        &CI_FAILED_THROTTLE
+    } else {
+        &CI_DONE_THROTTLE
+    };
+    if !throttle.get_or_init(Throttle::default).allow(Instant::now()) {
+        return;
+    }
+    let lang = match app.try_state::<crate::AppState>() {
+        Some(state) => crate::notify_text::lang(&state.db).await,
+        None => crate::notify_text::remembered(),
+    };
+    let body = ci_body(lang.texts(), failed);
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, body)).await;
+}
+
+/// События окна, о которых системе сообщает ядро по коду из закрытого списка
+/// (`attention_event`). Текст выбирает ядро и он постоянный: окно не может
+/// подставить в системное уведомление ни слова.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowEvent {
+    TransferFailed,
+    RecordingStopped,
+    SessionLost,
+    SyncProblem,
+    FileEditConflict,
+    TracesFound,
+    FeedFound,
+}
+
+impl WindowEvent {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn body(self, t: &'static crate::notify_text::Texts) -> &'static str {
+        match self {
+            Self::TransferFailed => t.transfer_failed,
+            Self::RecordingStopped => t.recording_stopped,
+            Self::SessionLost => t.session_lost,
+            Self::SyncProblem => t.sync_problem,
+            Self::FileEditConflict => t.file_edit_conflict,
+            Self::TracesFound => t.traces_found,
+            Self::FeedFound => t.feed_found,
+        }
+    }
+}
+
+/// Системное уведомление о событии окна. Окно в фокусе — молчим; не чаще раза
+/// в минуту на каждый вид. Решение «показывать ли» (центр уведомлений, «Не
+/// беспокоить») принимает окно до вызова.
+pub async fn window_event(app: &AppHandle, event: WindowEvent) {
+    if app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_focused().unwrap_or(false))
+    {
+        return;
+    }
+    static THROTTLES: [std::sync::OnceLock<Throttle>; 7] = [
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+        std::sync::OnceLock::new(),
+    ];
+    if !THROTTLES[event.index()]
+        .get_or_init(Throttle::default)
+        .allow(Instant::now())
+    {
+        return;
+    }
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return;
+    };
+    let body = event.body(crate::notify_text::lang(&state.db).await.texts());
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, body)).await;
 }
 
 /// Ограничитель частоты. Отдельный тип, чтобы проверять без часов и окна.
@@ -80,8 +218,46 @@ pub async fn enabled(db: &SqlitePool) -> bool {
 /// Нужно решение человека. Если окно в фокусе — ничего не делаем: он и так
 /// смотрит на него.
 pub async fn needs_decision(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
+    if !highlight(app).await {
         return;
+    }
+    constant_notification(app).await;
+}
+
+/// Постоянное уведомление «ждёт решения» с ограничением частоты.
+pub async fn constant_notification(app: &AppHandle) {
+    if !constant_allowed() {
+        return;
+    }
+    constant_notification_now(app).await;
+}
+
+/// Ограничитель частоты постоянного уведомления: `true` — можно, момент
+/// запомнен. Вызывающий, получивший `true`, обязан показать уведомление сам
+/// (`constant_notification_now`).
+pub fn constant_allowed() -> bool {
+    THROTTLE.get_or_init(Throttle::default).allow(Instant::now())
+}
+
+/// Показать постоянное уведомление без проверки частоты.
+pub async fn constant_notification_now(app: &AppHandle) {
+    // Вызов D-Bus блокирующий: его место в потоке для блокирующих задач, а не
+    // в рабочем потоке исполнителя, который он мог бы занять надолго.
+    let lang = match app.try_state::<crate::AppState>() {
+        Some(state) => crate::notify_text::lang(&state.db).await,
+        None => Default::default(),
+    };
+    let body = lang.texts().waiting;
+    let app = app.clone();
+    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, body)).await;
+}
+
+/// Подсветка окна без уведомления. `false` — показывать нечего (окна нет,
+/// оно в фокусе или уведомления выключены). Подсветка не ограничена по частоте
+/// сознательно: она не звучит, снимается при фокусе и не копится.
+pub async fn highlight(app: &AppHandle) -> bool {
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
     };
     // Для разбора жалоб «план не показался»: в каком состоянии было окно.
     let focused = window.is_focused().unwrap_or(false);
@@ -92,14 +268,14 @@ pub async fn needs_decision(app: &AppHandle) {
         "план ждёт решения: окно в фокусе={focused}, свёрнуто={minimized}, видимо={visible}"
     );
     if focused {
-        return;
+        return false;
     }
     // Без состояния настройку не прочитать, а значит и не проверить: молчим.
     let Some(state) = app.try_state::<crate::AppState>() else {
-        return;
+        return false;
     };
     if !enabled(&state.db).await {
-        return;
+        return false;
     }
     // Свёрнутое или скрытое окно подсветка не спасает (на Wayland это лишь
     // подсказка панели): план ждёт решения пять минут, а человек его не видит.
@@ -113,14 +289,7 @@ pub async fn needs_decision(app: &AppHandle) {
     if let Err(e) = window.request_user_attention(Some(UserAttentionType::Critical)) {
         tracing::warn!(target: "attention", "подсветка окна не удалась: {e}");
     }
-    if !THROTTLE.get_or_init(Throttle::default).allow(Instant::now()) {
-        return;
-    }
-    // Вызов D-Bus блокирующий: его место в потоке для блокирующих задач, а не
-    // в рабочем потоке исполнителя, который он мог бы занять надолго.
-    let app = app.clone();
-    let _ = tokio::task::spawn_blocking(move || show(&app, NOTIFICATION_TITLE, NOTIFICATION_BODY))
-        .await;
+    true
 }
 
 /// Единственное место, где уведомление уходит в систему. Тексты — `&'static
@@ -128,8 +297,7 @@ pub async fn needs_decision(app: &AppHandle) {
 fn show(app: &AppHandle, title: &'static str, body: &'static str) {
     #[cfg(target_os = "linux")]
     {
-        let _ = app;
-        linux::show(title, body);
+        linux::show(app, title, body);
     }
     // macOS: системный центр уведомлений, если запущены из .app. Иначе
     // (`pnpm tauri dev`) — плагин, как раньше: так хоть что-то видно.
@@ -437,9 +605,14 @@ mod linux {
         }
     }
 
-    pub fn show(title: &'static str, body: &'static str) {
+    pub fn show(app: &tauri::AppHandle, title: &'static str, body: &'static str) {
         set_urgent(true);
-        let Some(bus) = bus() else { return };
+        // Уведомление идёт с того же соединения, что слушает нажатия
+        // (`notify_actions`): GNOME и dunst шлют `ActionInvoked` только вызвавшему.
+        let Some(bus) = crate::notify_actions::linux::session_bus() else {
+            return;
+        };
+        let open = crate::notify_text::remembered().texts().open;
         let reply = bus.call_method(
             Some("org.freedesktop.Notifications"),
             "/org/freedesktop/Notifications",
@@ -452,13 +625,19 @@ mod linux {
                 DESKTOP_ENTRY,
                 title,
                 body,
-                Vec::<&str>::new(),
+                // `default` — щелчок по самому уведомлению; подписанная кнопка —
+                // то же самое словами. Без своих действий Plasma рисовала «Open»
+                // по desktop-entry и запускала второй экземпляр без токена.
+                vec!["default", open, "open", open],
                 notification_hints(),
                 0i32,
             ),
         );
         match reply.and_then(|m| m.body().deserialize::<u32>()) {
-            Ok(id) => LAST_ID.store(id, Ordering::Relaxed),
+            Ok(id) => {
+                LAST_ID.store(id, Ordering::Relaxed);
+                crate::notify_actions::linux::watch_attention(app, id);
+            }
             Err(e) => tracing::warn!(target: "attention", "уведомление не показалось: {e}"),
         }
     }
@@ -527,6 +706,20 @@ mod tests {
         // тест фиксирует сам текст, чтобы его правка была осознанной.
         assert_eq!(NOTIFICATION_TITLE, "Darwaza");
         assert_eq!(NOTIFICATION_BODY, "Darwaza ждёт вашего решения");
+    }
+
+    /// О сборке в CI уведомление на языке окна, и неудача с удачей не перепутаны.
+    #[test]
+    fn a_finished_build_is_told_in_the_language_of_the_window() {
+        use crate::notify_text::Lang;
+        assert_eq!(ci_body(Lang::En.texts(), true), "A CI build failed");
+        assert_eq!(ci_body(Lang::En.texts(), false), "A CI build finished");
+        let all = [Lang::En, Lang::Ru, Lang::Uz, Lang::Kk, Lang::Ky, Lang::Tr];
+        let told: std::collections::HashSet<&str> = all
+            .iter()
+            .flat_map(|l| [ci_body(l.texts(), true), ci_body(l.texts(), false)])
+            .collect();
+        assert_eq!(told.len(), all.len() * 2);
     }
 
     #[tokio::test]

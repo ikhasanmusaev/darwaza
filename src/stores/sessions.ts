@@ -11,6 +11,7 @@ import { useHostsStore } from "./hosts";
 import { useBookmarksStore } from "./bookmarks";
 import { useLayoutStore } from "./layout";
 import { useAuthPromptStore } from "./auth_prompt";
+import { noteEarlyStatus, takeEarlyStatus } from "./early_status";
 
 export interface SessionTab {
   /** UUID от backend. */
@@ -25,6 +26,11 @@ export interface SessionTab {
   error: string | null;
   /** Открыто (ms epoch) для сортировки/восстановления. */
   openedAt: number;
+  /**
+   * Вкладку открыл агент, и человек в неё ещё не заходил. Снимает только
+   * `agentTabSeen`: сначала окно включает паузу для клавиш.
+   */
+  agentOpened?: boolean;
 }
 
 /**
@@ -79,6 +85,9 @@ export const useSessionsStore = defineStore("sessions", () => {
     const authPrompt = useAuthPromptStore();
     unsubscribe = await listenSessionEvents({
       onStatus: ({ sessionId, status, error }) => {
+        // Вкладки ещё нет: `open()` ждёт ответа `connect`, а быстрый отказ
+        // мог прийти раньше. Запоминаем, `open()` посмотрит.
+        if (findIndex(sessionId) < 0) noteEarlyStatus(sessionId, status, error);
         patch(sessionId, { status, error: error ?? null });
       },
       onData: ({ sessionId, chunk }) => {
@@ -125,23 +134,45 @@ export const useSessionsStore = defineStore("sessions", () => {
     });
   }
 
-  /** Открыть сессию для хоста: вызывает backend, добавляет вкладку, делает её активной. */
-  async function open(hostId: number, hostLabel: string): Promise<string> {
-    const { sessionId } = await sshApi.connect(hostId);
+  /**
+   * Открыть сессию для хоста: вызывает backend, добавляет вкладку, делает её
+   * активной. `byAgent` — вкладку попросил агент: в «частые серверы» такое
+   * подключение не идёт, и активной вкладка не становится. Человек может в этот
+   * миг печатать в другой: его текст ушёл бы на чужой сервер, а Enter выполнил
+   * бы подготовленную команду.
+   */
+  async function open(hostId: number, hostLabel: string, byAgent = false): Promise<string> {
+    return openTab(hostId, hostLabel, byAgent ? "agent" : "person");
+  }
+
+  async function openTab(
+    hostId: number,
+    hostLabel: string,
+    by: "person" | "agent" | "restore",
+  ): Promise<string> {
+    const { sessionId } = await sshApi.connect(hostId, by === "person");
+    // Событие могло прийти раньше ответа: без этого вкладка висела бы в
+    // «Подключение…» без причины.
+    const early = takeEarlyStatus(sessionId);
     const tab: SessionTab = {
       sessionId,
       hostId,
       hostLabel,
-      status: "CONNECTING",
-      error: null,
+      status: early?.status ?? "CONNECTING",
+      error: early?.error ?? null,
       openedAt: Date.now(),
     };
+    if (by === "agent") tab.agentOpened = true;
     sessions.value = [...sessions.value, tab];
-    activeSessionId.value = sessionId;
+    if (by !== "agent") activeSessionId.value = sessionId;
     rememberOpenTabs();
     return sessionId;
   }
 
+  /** Человек зашёл во вкладку, которую открыл агент: дальше она обычная. */
+  function agentTabSeen(sessionId: string) {
+    patch(sessionId, { agentOpened: false });
+  }
 
   /**
    * Ключ, под которым помнятся открытые вкладки (#145).
@@ -151,6 +182,10 @@ export const useSessionsStore = defineStore("sessions", () => {
    * нечего — можно только подключиться заново к тем же машинам.
    */
   const OPEN_TABS_KEY = "session.open_hosts";
+  /** Восстановление идёт: повторный вызов `restoreOpenTabs` ничего не делает. */
+  let restoring = false;
+  /** Человек закрыл вкладку во время восстановления. */
+  let restoreCancelled = false;
 
   /**
    * Запомнить, какие хосты сейчас открыты.
@@ -162,6 +197,10 @@ export const useSessionsStore = defineStore("sessions", () => {
     // Пока восстановление выключено, список не перезаписываем: иначе первый
     // же запуск без вкладок стёр бы сохранённое.
     if (useSettingsStore().get("session.restore_tabs") !== "true") return;
+    // Пока вкладки возвращаются, открыта только часть списка: записав её,
+    // потеряли бы хосты, до которых очередь не дошла, — например, если
+    // приложение закроют посреди восстановления. Запишем один раз, в конце.
+    if (restoring) return;
     const ids = sessions.value.map((s) => s.hostId);
     void useSettingsStore()
       .set(OPEN_TABS_KEY, JSON.stringify(ids))
@@ -194,8 +233,10 @@ export const useSessionsStore = defineStore("sessions", () => {
     useLayoutStore().forget(sessionId);
 
     if (activeSessionId.value === sessionId) {
-      activeSessionId.value =
-        sessions.value[sessions.value.length - 1]?.sessionId ?? null;
+      // Вкладку агента, в которую человек не заходил, сами не показываем: после
+      // `exit` следующий Enter попал бы в подготовленную команду.
+      const next = sessions.value.filter((s) => !s.agentOpened).pop();
+      activeSessionId.value = next?.sessionId ?? null;
     }
     rememberOpenTabs();
   }
@@ -207,6 +248,9 @@ export const useSessionsStore = defineStore("sessions", () => {
   async function close(sessionId: string): Promise<void> {
     const tab = sessions.value.find((s) => s.sessionId === sessionId);
     if (!tab) return;
+    // Человек закрыл вкладку, пока остальные ещё возвращаются: дальше он
+    // решает сам, открывать за него следующие не нужно (#249).
+    if (restoring) restoreCancelled = true;
     const isLive = tab.status !== "CLOSED" && tab.status !== "FAILED";
     if (isLive) {
       try {
@@ -237,7 +281,10 @@ export const useSessionsStore = defineStore("sessions", () => {
   async function settled(sessionId: string, limitMs = 120_000): Promise<void> {
     const pending = new Set<SessionStatus>(["CONNECTING", "AUTHENTICATING", "PTY_OPENING"]);
     const deadline = Date.now() + limitMs;
-    while (Date.now() < deadline) {
+    // Быстрое подключение замечаем сразу, а долгое ожидание ответа человека не
+    // дёргает backend три раза в секунду: пауза растёт до двух секунд (#249).
+    let pause = 300;
+    while (Date.now() < deadline && !restoreStopped()) {
       let snapshot;
       try {
         snapshot = await sshApi.activeSessions();
@@ -246,8 +293,14 @@ export const useSessionsStore = defineStore("sessions", () => {
       }
       const mine = snapshot.find((s) => s.sessionId === sessionId);
       if (!mine || !pending.has(mine.status)) return;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, pause));
+      pause = Math.min(Math.round(pause * 1.5), 2000);
     }
+  }
+
+  /** Продолжать восстановление не нужно: человек отменил его делом или настройкой. */
+  function restoreStopped(): boolean {
+    return restoreCancelled || useSettingsStore().get("session.restore_tabs") !== "true";
   }
 
   /**
@@ -262,22 +315,41 @@ export const useSessionsStore = defineStore("sessions", () => {
    * важный из них не должен отменять восстановление всех.
    */
   async function restoreOpenTabs(): Promise<void> {
+    // Второй вызов, пока первый не закончил (окно разблокировали дважды,
+    // повторный монтаж), открыл бы те же вкладки ещё раз (#249).
+    if (restoring) return;
     if (sessions.value.length > 0) return;
+    restoring = true;
+    restoreCancelled = false;
+    let started: boolean;
+    try {
+      started = await restoreSavedTabs();
+    } finally {
+      restoring = false;
+    }
+    // Восстановление закончилось — доведено до конца или человек взял дело в
+    // свои руки, закрыв вкладку: с этого момента список снова отражает то, что
+    // открыто. Если его выключили настройкой, запись сама ничего не сделает.
+    if (started) rememberOpenTabs();
+  }
+
+  /** Возвращает `true`, если дошло до открытия вкладок. */
+  async function restoreSavedTabs(): Promise<boolean> {
 
     const settings = useSettingsStore();
     await settings.ensureLoaded();
     // По умолчанию выключено (2026-11-04): чистый запуск без вкладок. Сохранённый
     // список при этом не трогаем — включат настройку, и он снова пригодится.
-    if (settings.get("session.restore_tabs") !== "true") return;
+    if (settings.get("session.restore_tabs") !== "true") return false;
 
     let ids: unknown;
     try {
       ids = JSON.parse(settings.get(OPEN_TABS_KEY) ?? "[]");
     } catch {
       // Список испорчен — не повод падать при запуске.
-      return;
+      return false;
     }
-    if (!Array.isArray(ids) || ids.length === 0) return;
+    if (!Array.isArray(ids) || ids.length === 0) return false;
 
     // Имя хоста нужно для подписи вкладки, и брать его надо из списка, а не
     // из запомненного: хост могли переименовать между запусками.
@@ -288,8 +360,12 @@ export const useSessionsStore = defineStore("sessions", () => {
       const host = hosts.hosts.find((h) => h.id === hostId);
       // Хост удалили — восстанавливать нечего, и это не ошибка.
       if (!host) continue;
+      // Пока ждали предыдущий хост, человек мог закрыть вкладку или выключить
+      // настройку: остальное за него не открываем.
+      if (restoreStopped()) return true;
       try {
-        const sessionId = await open(host.id, host.name);
+        // Человек этот сервер сейчас не выбирал: в «частые» не считаем.
+        const sessionId = await openTab(host.id, host.name, "restore");
         // Следующий хост — только когда этот определился: вопросы приходят по
         // одному, как при открытии вкладок вручную.
         await settled(sessionId);
@@ -298,6 +374,7 @@ export const useSessionsStore = defineStore("sessions", () => {
         // отменять восстановление остальных.
       }
     }
+    return true;
   }
 
   /** Послать stdin в активную сессию. Используется TerminalPane.vue. */
@@ -347,6 +424,8 @@ export const useSessionsStore = defineStore("sessions", () => {
     if (tab.title) patch(id, { title: tab.title });
     forget(sessionId);
     setActive(id);
+    // Запись шла при обрыве — новая сессия продолжает её новым файлом.
+    void useRecordingsStore().resumeAfterReconnect(sessionId, id);
     return id;
   }
 
@@ -388,6 +467,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     unread,
     init,
     open,
+    agentTabSeen,
     close,
     send,
     resize,

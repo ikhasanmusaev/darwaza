@@ -1,6 +1,10 @@
 pub mod agent;
+pub mod audit;
 mod app_menu;
 mod attention;
+mod notify_actions;
+mod notify_text;
+mod ci;
 mod commands;
 mod connection_log;
 mod crash;
@@ -9,13 +13,21 @@ mod download_mark;
 mod drag_out;
 pub mod db;
 pub mod errors;
+mod exit_guard;
+mod file_bookmarks;
+mod feed;
 mod file_edit;
 mod forwarding;
+mod host_meta;
+mod traces;
 pub mod keyring_store;
 mod known_hosts;
 mod master;
+mod metrics;
 mod paths;
 mod preview;
+mod raise;
+pub mod protect;
 #[cfg(windows)]
 pub mod winsec;
 mod pty;
@@ -51,6 +63,8 @@ pub struct AppState {
     pub owner_names: sftp::owners::RemoteNames,
     /// Планы агента, ожидающие решения человека (#205).
     pub plans: agent::PlanQueue,
+    /// Очередь подтверждённых задач агента по серверам (#318). Только в памяти.
+    pub queue: agent::queue::AgentQueue,
     /// «Доверие на время»: серверы, где агент идёт без окна подтверждения.
     /// Только в памяти (#307).
     pub trust: agent::trust::TrustState,
@@ -64,13 +78,9 @@ pub struct AppState {
 /// повторный запуск из лаунчера должен вернуть человека к нему, а не молча
 /// ничего не сделать.
 fn raise_main_window(app: &tauri::AppHandle) {
-    let window = app
-        .get_webview_window("main")
-        .or_else(|| app.webview_windows().into_values().next());
-    let Some(window) = window else { return };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    // Токен активации — у только что запущенного процесса, а не у этого:
+    // он оставил его файлом (`raise::stash_launch_token`).
+    raise::raise(app, raise::take_launch_token());
 }
 
 /// Поднять канал для агента (#202).
@@ -202,6 +212,10 @@ pub fn run() {
     // успел сбросить буфер при выходе.
     let _log_guard = init_logging();
 
+    // Токен активации, выданный лаунчером этому процессу: если он окажется
+    // вторым экземпляром, работающий поднимет окно с этим токеном.
+    raise::stash_launch_token();
+
     // Хук ставим до всего остального: паника на раннем старте тоже должна
     // попасть в отчёт, если сбор включён.
     crash::install_hook();
@@ -210,6 +224,9 @@ pub fn run() {
     // иначе она создастся пустой в новом каталоге, а старая останется
     // лежать рядом никем не замеченной.
     paths::migrate_from_legacy_name();
+    // Записи сеансов с %APPDATA% в локальный каталог: один раз, не на потоке терминала.
+    #[cfg(windows)]
+    std::thread::spawn(recording::migrate_roaming_recordings);
 
     // Временные копии файлов сервера от прошлого запуска больше не нужны.
     file_edit::clean_leftovers();
@@ -234,20 +251,35 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         // Проверка обновлений (#164). Плагин ничего не делает сам: он даёт
-        // команду, которую зовёт интерфейс по кнопке. Автоматическая проверка
-        // при запуске сознательно не включена — приложение обязано работать
-        // без сети, и лезть в неё без спроса ему незачем.
+        // команды, которые зовёт интерфейс. Скачивание и установка — только по
+        // кнопке; узнать о новой версии интерфейс может и сам, раз в сутки
+        // (#355, src/lib/updateCheck.ts), это выключается в «О программе».
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Уведомление «ждут решения» (#252): текст без деталей, см. attention.rs.
         .plugin(tauri_plugin_notification::init());
     // ⌘W на Mac должен закрывать вкладку, а не окно: см. app_menu.rs.
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(app_menu::build);
+    let builder = builder.menu(app_menu::build).on_menu_event(|app, event| {
+        if event.id().as_ref() == app_menu::QUIT_ID {
+            exit_guard::quit(app);
+        }
+    });
     let app = builder
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Focused(true) = event {
-                attention::clear(window.app_handle());
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                commands::stop_all_metrics_watchers(webview.app_handle().clone());
+                commands::stop_all_ci_watchers();
             }
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(true) => attention::clear(window.app_handle()),
+            // Крестик, Alt+F4, «Закрыть» в панели задач: спросить, если есть что терять.
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" && exit_guard::hold(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+            _ => {}
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -276,9 +308,14 @@ pub fn run() {
                             drags: drag_out::DragManager::new(),
                             owner_names: Default::default(),
                             plans: agent::PlanQueue::new(),
+                            queue: agent::queue::AgentQueue::new(),
                             trust: agent::trust::TrustState::new(),
                             sync: sync::session::SyncSession::new(),
                         });
+
+                        // Уведомления о законченных сборках CI (#183): задача спит,
+                        // пока нет связей и настройка не «выкл».
+                        commands::spawn_ci_notifier(handle.clone());
 
                         // Однократный перенос паролей keyring со старого имени
                         // службы: чтение переносит только прочитанное.
@@ -305,6 +342,9 @@ pub fn run() {
                         // регистрации состояния: задача берёт из него базу и
                         // сессию.
                         sync::schedule::spawn(handle.clone());
+                        // Лента уязвимостей: при запуске и раз в 6 часов; без
+                        // открытых ключей в программе запросов нет.
+                        commands::feed::spawn(handle.clone());
                     }
                     Err(e) => {
                         error!(target: "db", "failed to init db: {e:#}");
@@ -320,6 +360,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup::startup_failure,
+            exit_guard::exit_state,
+            exit_guard::exit_shown,
+            exit_guard::exit_confirm,
             commands::ping,
             commands::groups_list,
             commands::groups_create,
@@ -331,15 +374,65 @@ pub fn run() {
             commands::hosts_update,
             commands::hosts_remove,
             commands::ssh_config_preview,
+            commands::traces_check,
+            commands::traces_check_full,
+            commands::feed_status,
+            commands::feed_refresh,
+            commands::feed_check_host,
+            commands::feed_host_result,
+            commands::feed_told,
+            commands::feed_fix_prepare,
+            commands::feed_lists_prepare,
+            commands::feed_fix_run,
+            commands::feed_fix_stop,
+            commands::feed_fix_state,
+            commands::traces_findings,
+            commands::snapshot_accept,
+            commands::traces_set_host,
+            commands::traces_enabled,
+            commands::traces_host_pref,
+            commands::snapshot_review,
+            commands::snapshot_rebase,
+            commands::attacks_confirm_logins,
+            commands::attacks_scan,
+            commands::attacks_scan_full,
             commands::identities_list,
             commands::identities_used_by,
             commands::identities_get,
             commands::identities_create,
             commands::identities_update,
             commands::identities_remove,
+            commands::identities_remove_unused_passwords,
             commands::identity_set_password,
             commands::identity_set_passphrase,
             commands::ssh_connect,
+            commands::metrics_watch,
+            commands::metrics_buffer,
+            commands::metrics_history,
+            commands::metrics_clear,
+            commands::audit_start,
+            commands::audit_cancel,
+            commands::audit_last,
+            commands::ci_token_inspect,
+            commands::ci_tokens_list,
+            commands::ci_token_add,
+            commands::ci_token_check,
+            commands::ci_token_remove,
+            commands::ci_token_create_url,
+            commands::ci_links_list,
+            commands::ci_link_add,
+            commands::ci_link_update,
+            commands::ci_link_remove,
+            commands::ci_runs,
+            commands::ci_jobs,
+            commands::ci_watch,
+            commands::ci_latest,
+            commands::ci_run_open,
+            commands::ci_job_log,
+            commands::ci_actions_state,
+            commands::ci_action_prepare,
+            commands::ci_action_confirm,
+            commands::ci_action_dismiss,
             commands::sftp_connect,
             commands::ssh_send,
             commands::ssh_resize,
@@ -355,6 +448,7 @@ pub fn run() {
             commands::known_hosts_clear,
             commands::known_hosts_import_preview,
             commands::known_hosts_import,
+            commands::attention_event,
             commands::settings_get,
             commands::settings_set,
             commands::settings_remove,
@@ -365,7 +459,13 @@ pub fn run() {
             commands::onboarding_done,
             commands::recovery_key_save,
             commands::connection_logs_list,
+            commands::connection_history,
+            commands::hosts_popular,
+            commands::host_unlinked_recordings,
             commands::agent_log_list,
+            commands::agent_unattended_summary,
+            commands::agent_unattended_list,
+            commands::agent_unattended_mark_seen,
             commands::logs_dir,
             commands::logs_open_dir,
             commands::sync_status,
@@ -376,12 +476,41 @@ pub fn run() {
             commands::sync_recovery_issue,
             commands::sync_recover,
             commands::sync_now,
+            commands::sync_restored_list,
+            commands::sync_restored_clear,
+            commands::protect::protect_catalog,
+            commands::protect::protect_prepare,
+            commands::protect::protect_prepare_removal,
+            commands::protect::protect_preview,
+            commands::protect::protect_run,
+            commands::protect::protect_cancel,
+            commands::protect::protect_cleanup,
+            commands::protect::protect_history,
+            commands::protect::protect_state,
+            commands::sync_allow_mass_delete,
+            commands::sync_restorable,
+            commands::sync_restore,
+            commands::sync_dismiss_old_version_edits,
+            commands::sync_overwrite_old_version_edit,
+            commands::sync_overwrite_refused_record,
+            commands::sync_recreate_record,
+            commands::sync_dismiss_refused_records,
             commands::sync_first_run_question,
-            commands::sync_apply_first_choice,
+            // sync_apply_first_choice снята с регистрации, пока окно первого
+            // входа не вызывает её (#306, #313): команда без вызывающего —
+            // лишняя поверхность.
+            commands::agent_sudo_list_check,
             commands::agent_plans_pending,
             commands::agent_plan_approve,
             commands::agent_plan_reject,
             commands::agent_plans_reject_all,
+            commands::agent_queue_get,
+            commands::agent_queue_all,
+            commands::agent_queue_set,
+            commands::agent_queue_pause,
+            commands::agent_queue_cancel,
+            commands::agent_queue_run_now,
+            commands::agent_queue_advice,
             commands::agent_trust_list,
             commands::agent_trust_grant,
             commands::agent_trust_revoke,
@@ -396,6 +525,7 @@ pub fn run() {
             commands::snippets_remove,
             commands::sftp_home,
             commands::sftp_list,
+            commands::sftp_list_counted,
             commands::sftp_parent,
             commands::sftp_mkdir,
             commands::sftp_remove,
@@ -406,8 +536,6 @@ pub fn run() {
             commands::local_preview,
             commands::sftp_stat,
             commands::sftp_chmod,
-            commands::sftp_download,
-            commands::sftp_upload,
             commands::sftp_put_clipboard_image,
             commands::sftp_close,
             commands::sftp_root_open,
@@ -455,11 +583,17 @@ pub fn run() {
             commands::recordings_list,
             commands::recordings_remove,
             commands::recording_read,
+            commands::recordings_active,
+            commands::recordings_total_size,
             commands::recordings_dir,
-            commands::transfer_download,
-            commands::transfer_upload,
             commands::transfer_tree,
             commands::transfer_cancel,
+            commands::files_search,
+            commands::files_search_cancel,
+            commands::file_bookmarks_list,
+            commands::file_bookmarks_add,
+            commands::file_bookmarks_remove,
+            commands::file_bookmarks_rename,
             commands::transfers_download_dir,
             commands::crash_reports_enabled,
             commands::crash_reports_set_enabled,
@@ -481,8 +615,21 @@ pub fn run() {
         if let RunEvent::ExitRequested { .. } = event {
             if let Some(state) = handle.try_state::<AppState>() {
                 let manager = state.ssh.clone();
+                let plans = state.plans.clone();
+                let queue = state.queue.clone();
                 tauri::async_runtime::block_on(async move {
-                    shutdown_sessions(&manager).await;
+                    // Каким бы путём ни выходили, планы агента больше не подтвердить,
+                    // а ждущие в очереди не начнутся.
+                    plans.close().await;
+                    queue.close();
+                    // Зависшая сессия не должна мешать программе закрыться.
+                    let limit = Duration::from_secs(2);
+                    if tokio::time::timeout(limit, shutdown_sessions(&manager))
+                        .await
+                        .is_err()
+                    {
+                        warn!(target: "shutdown", "сессии не закрылись за {limit:?}: выходим так");
+                    }
                 });
             }
         }

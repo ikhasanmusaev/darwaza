@@ -938,6 +938,23 @@ impl MasterKeyring {
         ref_id: i64,
         secret: &str,
     ) -> Result<()> {
+        self.store_secret_in(db, kind, ref_id, secret).await
+    }
+
+    /// То же, но запись идёт через переданный исполнитель — например, через
+    /// открытую транзакцию: строка, секрет и привязка тогда ложатся вместе или
+    /// не ложатся вовсе. Из пула в это время писать нельзя: транзакция держит
+    /// запись, и вторая писавшая сторона ждала бы её.
+    pub async fn store_secret_in<'e, E>(
+        &self,
+        executor: E,
+        kind: &str,
+        ref_id: i64,
+        secret: &str,
+    ) -> Result<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
         let key = self
             .inner
             .read()
@@ -956,7 +973,7 @@ impl MasterKeyring {
         .bind(ref_id)
         .bind(nonce)
         .bind(ciphertext)
-        .execute(db)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -996,10 +1013,19 @@ impl MasterKeyring {
     }
 
     pub async fn delete_secret(&self, db: &SqlitePool, kind: &str, ref_id: i64) -> Result<()> {
+        Self::delete_secret_in(db, kind, ref_id).await
+    }
+
+    /// То же через переданный исполнитель (транзакцию): запись и её секрет
+    /// уходят вместе.
+    pub async fn delete_secret_in<'e, E>(executor: E, kind: &str, ref_id: i64) -> Result<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
         sqlx::query("DELETE FROM vault WHERE kind = ?1 AND ref_id = ?2")
             .bind(kind)
             .bind(ref_id)
-            .execute(db)
+            .execute(executor)
             .await?;
         Ok(())
     }

@@ -22,9 +22,11 @@ import { sftpApi } from "../api/sftp";
 import { parseOsc52 } from "../lib/osc52";
 import { useSessionsStore } from "../stores/sessions";
 import { useSettingsStore } from "../stores/settings";
+import { useRecordingsStore } from "../stores/recordings";
 import { useBookmarksStore } from "../stores/bookmarks";
 import { getTheme } from "../lib/terminal-themes";
 import { isAppMod, isMacOS } from "../lib/platform";
+import { swallowHeldKeys } from "../lib/terminalFocus";
 import "xterm/css/xterm.css";
 
 const props = defineProps<{ sessionId: string }>();
@@ -38,6 +40,7 @@ const container = ref<HTMLDivElement | null>(null);
 const reconnecting = ref(false);
 const showSearch = ref(false);
 const searchQuery = ref("");
+const searchInput = ref<HTMLInputElement | null>(null);
 /** Что происходит с картинкой из буфера: идёт передача или она не удалась. */
 const imagePaste = ref<"uploading" | "failed" | null>(null);
 
@@ -120,7 +123,15 @@ let appThemeObserver: MutationObserver | null = null;
 const encoder = new TextEncoder();
 
 function fitAndPushResize() {
-  if (!fitAddon || !term) return;
+  if (!fitAddon || !term || !container.value) return;
+  // У скрытой вкладки размера нет: подгоним, когда её покажут.
+  if (container.value.clientWidth === 0) return;
+  // Вкладка появилась скрытой (её открыл агент), и размер знака ещё не измерен:
+  // xterm измеряет его, когда терминал впервые показан, — кадром-другим позже.
+  if (!fitAddon.proposeDimensions()) {
+    requestAnimationFrame(fitAndPushResize);
+    return;
+  }
   fitAddon.fit();
   // term.cols/rows обновляются синхронно после fit()
   store.resize(props.sessionId, term.cols, term.rows).catch(() => {
@@ -367,9 +378,7 @@ onMounted(() => {
   // Resize по контейнеру
   resizeObserver = new ResizeObserver(() => fitAndPushResize());
   resizeObserver.observe(container.value);
-
-  // Дать терминалу фокус
-  term.focus();
+  // Фокус новой вкладке даёт `terminalFocus.ts`, как и при любом переходе.
 });
 
 onBeforeUnmount(() => {
@@ -399,7 +408,7 @@ function openSearch() {
   showSearch.value = true;
   // Фокус на input в следующем тике, после рендера
   requestAnimationFrame(() => {
-    document.getElementById("terminal-search-input")?.focus();
+    searchInput.value?.focus();
   });
 }
 
@@ -408,6 +417,8 @@ function closeSearch() {
   searchQuery.value = "";
   searchAddon?.clearDecorations();
   term?.focus();
+  // Esc, которым закрыли поиск, оболочке не нужен.
+  swallowHeldKeys();
 }
 
 function findNext() {
@@ -442,8 +453,10 @@ async function reconnect() {
     const oldId = props.sessionId;
     const hostId = session.value.hostId;
     const label = session.value.hostLabel;
-    await store.open(hostId, label);
+    const newId = await store.open(hostId, label);
     await store.close(oldId);
+    // Запись прежней сессии шла — новая продолжает её новым файлом.
+    void useRecordingsStore().resumeAfterReconnect(oldId, newId);
   } finally {
     reconnecting.value = false;
   }
@@ -506,11 +519,13 @@ async function reconnect() {
     <!-- Search bar -->
     <div
       v-if="showSearch"
+      data-terminal-search
       class="absolute top-2 right-2 z-20 flex items-center gap-2 bg-surface-alt border border-edge rounded px-2 py-1.5 shadow-lg"
     >
       <Search :size="14" class="text-on-surface-muted" />
       <input
         id="terminal-search-input"
+        ref="searchInput"
         v-model="searchQuery"
         type="text"
         class="bg-transparent text-on-surface text-sm focus:outline-none w-40"

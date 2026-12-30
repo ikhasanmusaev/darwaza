@@ -15,6 +15,57 @@ export function openTrustDialog(hostId: number | null = null) {
 }
 
 /**
+ * Своё действие с доверием: окно помнит, что само включило или сняло доверие
+ * для сервера, и первое совпадающее событие ядра считает своим — о нём человеку
+ * всплывашка не нужна. Срок короткий: событие, пришедшее позже, уже чужое
+ * (другое окно, синхронизация) и должно быть показано.
+ */
+const OWN_TRUST_MS = 10_000;
+const ownTrust = new Map<string, number>();
+const ownKey = (hostId: number, on: boolean) => `${hostId}:${on ? "on" : "off"}`;
+
+/** Отметить перед вызовом ядра: событие может прийти раньше ответа. */
+export function markOwnTrust(hostId: number, on: boolean) {
+  ownTrust.set(ownKey(hostId, on), Date.now() + OWN_TRUST_MS);
+}
+
+/** Действие не удалось — отметка не должна заглушить чужое событие. */
+export function unmarkOwnTrust(hostId: number, on: boolean) {
+  ownTrust.delete(ownKey(hostId, on));
+}
+
+/** Своё ли это событие. Отметка одноразовая. */
+export function takeOwnTrust(hostId: number, on: boolean): boolean {
+  const until = ownTrust.get(ownKey(hostId, on));
+  if (until === undefined) return false;
+  ownTrust.delete(ownKey(hostId, on));
+  return Date.now() <= until;
+}
+
+/** Включить доверие щелчком человека в этом окне. Возвращает текст отказа или `null`. */
+export async function grantOwnTrust(
+  trust: { error: string | null; grant: (hostId: number, minutes: number) => Promise<void> },
+  hostId: number,
+  minutes: number,
+): Promise<string | null> {
+  markOwnTrust(hostId, true);
+  const { error } = await ownTrustError(trust, () => trust.grant(hostId, minutes));
+  if (error) unmarkOwnTrust(hostId, true);
+  return error;
+}
+
+/** Снять доверие щелчком человека в этом окне. Ошибку стор показывает сам. */
+export async function revokeOwnTrust(
+  trust: { error: string | null; revoke: (hostId: number) => Promise<void> },
+  hostId: number,
+) {
+  markOwnTrust(hostId, false);
+  await trust.revoke(hostId);
+  // Стор перед вызовом очищает ошибку: она есть — значит, ядро отказало.
+  if (trust.error !== null) unmarkOwnTrust(hostId, false);
+}
+
+/**
  * Выполнить действие стора и забрать ошибку, которую оно оставило.
  *
  * У стора одно поле `error` на всё: список, включение, остановку и папки.

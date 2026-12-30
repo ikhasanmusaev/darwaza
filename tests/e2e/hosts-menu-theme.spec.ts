@@ -33,7 +33,8 @@ interface State {
 
 async function start(page: Page, count: number): Promise<State> {
   const state: State = {
-    hosts: Array.from({ length: count }, (_, i) => host(i + 1)),
+    // Первому серверу открыт доступ агента: в его меню есть и «Доверие на время».
+    hosts: Array.from({ length: count }, (_, i) => ({ ...host(i + 1), agentAccess: i === 0 })),
     settings: {},
   };
   await mockTauriInvoke(page, {
@@ -43,6 +44,8 @@ async function start(page: Page, count: number): Promise<State> {
       state.hosts = state.hosts.filter((h) => h.id !== args.id);
     },
     connection_logs_list: () => [],
+    connection_history: () => [],
+    host_unlinked_recordings: () => [],
     groups_list: () => [],
     identities_list: () => [],
     snippets_list: () => [],
@@ -73,8 +76,9 @@ test.describe("меню «⋯» в списке серверов", () => {
     const menu = page.getByTestId("host-actions-list");
     await expect(menu).toBeVisible();
     await expect(menu).toBeInViewport({ ratio: 1 });
-    await expect(page.getByTestId("host-menu-logs")).toBeInViewport({ ratio: 1 });
     await expect(page.getByTestId("host-menu-delete")).toBeInViewport({ ratio: 1 });
+    // В меню остались только короткие действия: всё о сервере — на его странице.
+    await expect(menu.getByRole("menuitem")).toHaveCount(1);
 
     await page.getByTestId("host-menu-delete").click();
     await expect(menu).toHaveCount(0);
@@ -82,7 +86,7 @@ test.describe("меню «⋯» в списке серверов", () => {
     await expect(page.getByTestId("host-row")).toHaveCount(2);
   });
 
-  test("у нижнего края окна меню не выходит за окно; «История» открывает панель", async ({ page }) => {
+  test("у нижнего края окна меню не выходит за окно; «Управление» открывает страницу сервера с историей", async ({ page }) => {
     await start(page, 30);
     const last = page.getByTestId("host-row").last();
     const trigger = last.getByTestId("host-actions-menu");
@@ -101,8 +105,11 @@ test.describe("меню «⋯» в списке серверов", () => {
       expect(m.y + m.height).toBeLessThanOrEqual(t.y + 1);
     }
 
-    await page.getByTestId("host-menu-logs").click();
+    await page.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);
+    await last.getByTestId("host-manage").click();
+    await expect(page).toHaveURL(/\/hosts\/30\/manage$/);
+    await page.getByTestId("host-hub-tab-history").click();
     await expect(page.getByRole("heading", { name: "Ulanish tarixi" })).toBeVisible();
   });
 
@@ -118,7 +125,11 @@ test.describe("меню «⋯» в списке серверов", () => {
 
     await trigger.click();
     await expect(menu).toBeVisible();
-    await page.getByTestId("hosts-table").locator("thead").click();
+    // Щелчки мимо библиотека слушает не с самого показа, а со следующей задачи
+    // (setTimeout 0). Наша встаёт в очередь за ней.
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 0)));
+    // В угол шапки: в середине теперь стоят кнопки сортировки и ссылка на настройку проверки.
+    await page.getByTestId("hosts-table").locator("thead").click({ position: { x: 4, y: 4 } });
     await expect(menu).toHaveCount(0);
 
     await trigger.click();
@@ -136,8 +147,10 @@ test.describe("меню «⋯» в списке серверов", () => {
     await page.keyboard.press("Enter");
 
     await expect(page.getByTestId("host-actions-list")).toBeVisible();
-    await expect(page.getByTestId("host-menu-logs")).toBeFocused();
+    await expect(page.getByTestId("host-menu-trust")).toBeFocused();
     await page.keyboard.press("ArrowDown");
+    await expect(page.getByTestId("host-menu-delete")).toBeFocused();
+    await page.keyboard.press("End");
     await expect(page.getByTestId("host-menu-delete")).toBeFocused();
 
     await page.keyboard.press("Escape");
@@ -148,7 +161,7 @@ test.describe("меню «⋯» в списке серверов", () => {
 
     await trigger.focus();
     await page.keyboard.press("Enter");
-    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("End");
     await page.keyboard.press("Enter");
     await expect(page.getByRole("alertdialog")).toBeVisible();
   });

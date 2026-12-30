@@ -153,6 +153,13 @@ pub fn spawn(app: AppHandle) {
             let Some(reason) = reason else { continue };
 
             match crate::commands::sync_now(app.clone(), state.clone()).await {
+                Ok(report) if report.limit_hit => {
+                    // Предел сработал: работа не закончена, пауза растёт.
+                    failures = failures.saturating_add(1);
+                    last_sync = Instant::now();
+                    warn!(target: "sync", "проход по расписанию упёрся в предел ({failures})");
+                    let _ = app.emit(SYNC_EVENT, &report);
+                }
                 Ok(report) => {
                     failures = 0;
                     last_sync = Instant::now();
@@ -169,6 +176,11 @@ pub fn spawn(app: AppHandle) {
                     // повод считать синхронизацию неудавшейся.
                     let _ = app.emit(SYNC_EVENT, &report);
                 }
+                // Проход прервал выход из аккаунта или смена сервера: это не
+                // сбой связи, и пауза от него не растёт (#314).
+                Err(e) if is_cancelled_error(&e) => {
+                    info!(target: "sync", "проход по расписанию прерван выходом");
+                }
                 Err(e) => {
                     failures = failures.saturating_add(1);
                     last_sync = Instant::now();
@@ -180,6 +192,14 @@ pub fn spawn(app: AppHandle) {
             }
         }
     });
+}
+
+/// Код ошибки отмены (его отдаёт `sync_now`).
+const CANCELLED_CODE: &str = "errors.syncCancelled";
+
+/// Проход прерван выходом, а не упал.
+fn is_cancelled_error(error: &str) -> bool {
+    error == CANCELLED_CODE
 }
 
 /// Включена ли автоматическая синхронизация.
@@ -198,6 +218,12 @@ async fn auto_enabled(state: &AppState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cancelled_pass_is_not_a_failure() {
+        assert!(super::is_cancelled_error("errors.syncCancelled"));
+        assert!(!super::is_cancelled_error("errors.syncLimitReached"));
+    }
+
     use super::*;
 
     const NEVER: Duration = Duration::from_secs(86_400);

@@ -284,13 +284,23 @@ test.describe("копирование и вставка: Ctrl+Shift+C/V, Ctrl+In
     const sent: string[] = [];
     await ready(page, context, sent);
     await page.evaluate(() => navigator.clipboard.writeText("секрет"));
-    await page.keyboard.press("Control+KeyV");
-    // WebKitGTK запускал ещё и собственную вставку — имитируем её.
+    // WebKitGTK запускал ещё и собственную вставку — имитируем её. Она приходит
+    // сразу за нажатием, поэтому шлём её из самой страницы: отдельным шагом
+    // теста на нагруженной машине она опаздывала бы за окно подавления (400 мс),
+    // и тест проверял бы уже не это.
     await page.locator(".xterm-helper-textarea").last().evaluate((el) => {
-      const dt = new DataTransfer();
-      dt.setData("text/plain", "секрет");
-      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      const onKey = (e: Event) => {
+        if ((e as KeyboardEvent).code !== "KeyV") return;
+        el.removeEventListener("keydown", onKey);
+        setTimeout(() => {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", "секрет");
+          el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+        }, 0);
+      };
+      el.addEventListener("keydown", onKey);
     });
+    await page.keyboard.press("Control+KeyV");
     await expect.poll(() => JSON.stringify(sent)).toBe(JSON.stringify(["\u0016"]));
     await page.waitForTimeout(500);
     expect(sent.join("")).toBe("\u0016");
@@ -657,6 +667,88 @@ test.describe("S145 — восстановление вкладок", () => {
 
     // Список открытых хостов сохранён, но человек попросил не возвращать их.
     await expect(page.getByTestId("session-tab")).toHaveCount(0);
+  });
+});
+
+test.describe("#249 — восстановление вкладок можно отменить", () => {
+  /** Первое подключение висит на вопросе о пароле; второй хост ждёт своей очереди. */
+  function hanging(settings: Record<string, string>, connects: number[]) {
+    return {
+      ...makeHandlers(),
+      settings_all: () => settings,
+      settings_get: (args?: any) => settings[args?.key] ?? null,
+      settings_set: (args?: any) => {
+        settings[args.key] = args.value;
+      },
+      ssh_connect: (args?: any) => {
+        connects.push(args.hostId);
+        return { sessionId: `restore-${args.hostId}` };
+      },
+      ssh_active_sessions: () => [{ sessionId: "restore-1", hostId: 1, status: "AUTHENTICATING" }],
+    };
+  }
+
+  test("закрыл возвращённую вкладку — остальные за человека не открываются", async ({ page }) => {
+    const settings: Record<string, string> = { "session.restore_tabs": "true", "session.open_hosts": "[1,2]" };
+    const connects: number[] = [];
+    await mockTauriInvoke(page, hanging(settings, connects));
+    await page.goto("/hosts");
+    await expect(page.getByTestId("session-tab")).toHaveCount(1);
+
+    await page.getByTestId("session-tab").first().click({ button: "right" });
+    await page.getByTestId("tab-menu-close").click();
+    await expect(page.getByTestId("session-tab")).toHaveCount(0);
+
+    // Дольше самой длинной паузы опроса: второй хост так и не подключается.
+    await page.waitForTimeout(2500);
+    expect(connects).toEqual([1]);
+    await expect(page.getByTestId("session-tab")).toHaveCount(0);
+  });
+
+  test("приложение закрыли посреди восстановления — сохранённый список цел, оба хоста вернутся в следующий раз", async ({ page }) => {
+    const settings: Record<string, string> = { "session.restore_tabs": "true", "session.open_hosts": "[1,2]" };
+    const connects: number[] = [];
+    await mockTauriInvoke(page, hanging(settings, connects));
+    await page.goto("/hosts");
+    await expect(page.getByTestId("session-tab")).toHaveCount(1);
+    await page.waitForTimeout(500);
+    // Открыт только первый хост, но в список записана не эта часть.
+    expect(settings["session.open_hosts"]).toBe("[1,2]");
+
+    // Приложение закрыли и открыли заново: очередь начинается с начала.
+    await page.reload();
+    await expect(page.getByTestId("session-tab")).toHaveCount(1);
+    expect(settings["session.open_hosts"]).toBe("[1,2]");
+    expect(connects).toEqual([1, 1]);
+  });
+
+  test("закрыл вкладку посреди восстановления — дальше список снова отражает открытое", async ({ page }) => {
+    const settings: Record<string, string> = { "session.restore_tabs": "true", "session.open_hosts": "[1,2]" };
+    await mockTauriInvoke(page, hanging(settings, []));
+    await page.goto("/hosts");
+    await page.getByTestId("session-tab").first().click({ button: "right" });
+    await page.getByTestId("tab-menu-close").click();
+    await expect.poll(() => settings["session.open_hosts"], { timeout: 5000 }).toBe("[]");
+  });
+
+  test("выключил настройку, пока вкладки возвращаются, — следующая не открывается", async ({ page }) => {
+    const settings: Record<string, string> = { "session.restore_tabs": "true", "session.open_hosts": "[1,2]" };
+    const connects: number[] = [];
+    await mockTauriInvoke(page, hanging(settings, connects));
+    await page.goto("/hosts");
+    await expect(page.getByTestId("session-tab")).toHaveCount(1);
+
+    // Переход внутри приложения, без перезагрузки: восстановление продолжается.
+    await page.getByRole("button", { name: "Sozlamalar", exact: true }).click();
+    // Экран настроек открывается на «Аккаунте», переключатель — в «Внешнем виде».
+    await page.getByRole("navigation").getByRole("button", { name: "Ko'rinish", exact: true }).click();
+    await page.getByTestId("restore-tabs").uncheck();
+    await expect.poll(() => settings["session.restore_tabs"]).toBe("false");
+
+    await page.waitForTimeout(2500);
+    expect(connects).toEqual([1]);
+    // Уже открытая вкладка остаётся: отменяется только то, что ещё не начато.
+    await expect(page.getByTestId("session-tab")).toHaveCount(1);
   });
 });
 

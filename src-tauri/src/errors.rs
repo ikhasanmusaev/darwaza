@@ -58,6 +58,8 @@ pub mod codes {
     pub const MASTER_LOCKED_OUT: &str = "errors.masterLockedOut";
     pub const MASTER_TOTP_REQUIRED: &str = "errors.masterTotpRequired";
     pub const MASTER_TOTP_WRONG: &str = "errors.masterTotpWrong";
+    /// Секреты лежат под мастер-паролем, а хранилище заперто.
+    pub const VAULT_LOCKED: &str = "errors.vaultLocked";
     pub const MASTER_NOT_ENABLED: &str = "errors.masterNotEnabled";
     pub const MASTER_ALREADY_ENABLED: &str = "errors.masterAlreadyEnabled";
     pub const MASTER_EMPTY_PASSWORD: &str = "errors.masterEmptyPassword";
@@ -86,6 +88,10 @@ pub mod codes {
 
     /// Действие требует входа в аккаунт, а его нет.
     pub const SYNC_NOT_SIGNED_IN: &str = "errors.syncNotSignedIn";
+    /// Восстановить запись нельзя: копии на этом устройстве нет (#302).
+    pub const SYNC_NO_LOCAL_COPY: &str = "errors.syncNoLocalCopy";
+    /// Восстановить запись нельзя: удаление по ней не задержано (#302).
+    pub const SYNC_NOT_RESTORABLE: &str = "errors.syncNotRestorable";
 
     // ── Подключение по SSH (#178) ────────────────────────────────────────
     //
@@ -104,10 +110,85 @@ pub mod codes {
     pub const SSH_NO_KEY_PATH: &str = "errors.sshNoKeyPath";
     pub const SSH_KEY_UNREADABLE: &str = "errors.sshKeyUnreadable";
     pub const SSH_TOO_MANY_ROUNDS: &str = "errors.sshTooManyRounds";
+    /// CI (#180): ввод не прошёл проверку (репозиторий, ветка, токен).
+    pub const CI_BAD_INPUT: &str = "errors.ciBadInput";
+    /// Токен широкий: сохраняется только с явным согласием.
+    pub const CI_TOKEN_WIDE: &str = "errors.ciTokenWide";
+    pub const CI_TOKEN_REJECTED: &str = "errors.ciTokenRejected";
+    pub const CI_FORBIDDEN: &str = "errors.ciForbidden";
+    pub const CI_NOT_FOUND: &str = "errors.ciNotFound";
+    pub const CI_OFFLINE: &str = "errors.ciOffline";
+    pub const CI_RATE_LIMITED: &str = "errors.ciRateLimited";
+    pub const CI_REDIRECTED: &str = "errors.ciRedirected";
+    pub const CI_RENAMED: &str = "errors.ciRenamed";
+    pub const CI_CERTIFICATE: &str = "errors.ciCertificate";
+    pub const CI_LOCKED: &str = "errors.ciLocked";
+    pub const CI_FAILED: &str = "errors.ciFailed";
+    /// Лог задания больше 64 МиБ: читать целиком не будем.
+    pub const CI_LOG_TOO_LARGE: &str = "errors.ciLogTooLarge";
+    /// Действие не подходит состоянию запуска.
+    pub const CI_CONFLICT: &str = "errors.ciConflict";
+    /// Сервис отказался принять ввод действия.
+    pub const CI_UNPROCESSABLE: &str = "errors.ciUnprocessable";
+    /// У токена нет права запускать и перезапускать сборки.
+    pub const CI_NEEDS_WRITE: &str = "errors.ciNeedsWrite";
+    /// Для запуска у связи должны быть ветка и workflow.
+    pub const CI_NEEDS_WORKFLOW: &str = "errors.ciNeedsWorkflow";
+    /// Подтверждение устарело или уже использовано.
+    pub const CI_ACTION_EXPIRED: &str = "errors.ciActionExpired";
     pub const SSH_COMMAND_TIMEOUT: &str = "errors.sshCommandTimeout";
+    /// Сессия закрылась, пока открывался SFTP.
+    pub const SFTP_SESSION_CLOSED: &str = "errors.sftpSessionClosed";
+    /// Аудит этого сервера уже идёт.
+    pub const AUDIT_RUNNING: &str = "errors.auditRunning";
+    /// «Защита»: сервер ответил так, что подготовить прогон нельзя (мусор, не тот вывод).
+    pub const PROTECT_UNREADABLE: &str = "errors.protectUnreadable";
+    /// «Защита»: подготовка устарела (пять минут) или её нет — подготовить заново.
+    pub const PROTECT_EXPIRED: &str = "errors.protectExpired";
+    /// «Защита»: такого протокола нет.
+    pub const PROTECT_UNKNOWN_PROTOCOL: &str = "errors.protectUnknownProtocol";
+    /// «Защита»: показанный текст не совпал с тем, что выполнился бы (хеш).
+    pub const PROTECT_TEXT_CHANGED: &str = "errors.protectTextChanged";
+    /// «Защита»: запись сервера изменилась после подготовки.
+    pub const PROTECT_HOST_CHANGED: &str = "errors.protectHostChanged";
+    /// «Защита»: нужен пароль sudo.
+    pub const PROTECT_NEED_SUDO_PASSWORD: &str = "errors.protectNeedSudoPassword";
+    /// «Защита»: на сервере уже идёт прогон.
+    pub const PROTECT_RUNNING: &str = "errors.protectRunning";
+    /// «Защита»: пароль sudo не подошёл (одна попытка).
+    pub const PROTECT_SUDO_PASSWORD_WRONG: &str = "errors.protectSudoPasswordWrong";
+    /// Ключ сервера сменился с момента снимка: принимать находки нельзя, снимок снимают заново.
+    pub const TRACES_KEY_CHANGED: &str = "errors.tracesKeyChanged";
+    /// Ответ сервера для снимка пришёл не целиком или непонятен: снимок не тронут.
+    pub const TRACES_UNREADABLE: &str = "errors.tracesUnreadable";
+    /// «Защита»: таймер отката ещё взведён — убирать след рано.
+    pub const PROTECT_ROLLBACK_PENDING: &str = "errors.protectRollbackPending";
+    /// «Защита»: на сервере идёт задача агента.
+    pub const PROTECT_AGENT_BUSY: &str = "errors.protectAgentBusy";
+    /// «Блокировать перебор»: адрес человека неизвестен, а отдельного согласия нет.
+    pub const PROTECT_NEED_ADDRESS_CONSENT: &str = "errors.protectNeedAddressConsent";
+    /// «Исправить» в ленте угроз: команда на сервере не запустилась.
+    pub const FEED_FIX_NOT_STARTED: &str = "errors.feedFixNotStarted";
+    /// Во время аудита соединение с сервером пропало.
+    pub const AUDIT_SESSION_LOST: &str = "errors.auditSessionLost";
+    /// Своё соединение аудита не дождалось «подключено» за отведённый срок.
+    /// Метрики (#320): на сервере нет `/proc` (не Linux).
+    pub const METRICS_UNSUPPORTED: &str = "errors.metricsUnsupported";
+    /// Метрики: проба не удалась три раза подряд.
+    pub const METRICS_FAILED: &str = "errors.metricsFailed";
+    pub const AUDIT_NOT_CONNECTED: &str = "errors.auditNotConnected";
     /// Файлы root через `sudo` не открылись (#262): нет прав `sudo`, неверный
     /// пароль или на сервере нет `sftp-server`.
     pub const ROOT_SFTP_FAILED: &str = "errors.rootSftpFailed";
+    /// Сервер прислал имя записи, выводящее за выбранную папку (пустое, `..`,
+    /// с `/`, нулевой байт): передача или удаление отказаны целиком.
+    pub const TRANSFER_UNSAFE_NAME: &str = "errors.transferUnsafeName";
+    /// Вопрос о ключе сервера с таким номером не ждёт ответа (другой вопрос
+    /// или уже снят): окну остаётся убрать карточку.
+    pub const HOST_KEY_PROMPT_NOT_WAITING: &str = "errors.hostKeyPromptNotWaiting";
+    /// Имя с `:` или `\` при записи на Windows: ничего не скопировано, файл
+    /// надо переименовать на сервере.
+    pub const TRANSFER_NAME_NOT_FOR_WINDOWS: &str = "errors.transferNameNotForWindows";
     /// Правка в своём редакторе (#132): файл на сервере изменился, пока его
     /// правили; отправить не вышло; соединение закрыто.
     pub const EDIT_REMOTE_CHANGED: &str = "errors.editRemoteChanged";

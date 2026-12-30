@@ -18,9 +18,62 @@ use tokio::time::Instant;
 
 /// Каталог с записями: `$XDG_DATA_HOME/darwaza/recordings`.
 pub fn recordings_dir() -> Result<PathBuf> {
-    let dir = crate::paths::data_dir()?.join("recordings");
+    let dir = crate::paths::local_data_dir()?.join("recordings");
+    // На Windows это `%LOCALAPPDATA%`, не Roaming: записи не уезжают с профилем.
+    // Перенос старых записей — `migrate_roaming_recordings`, при запуске.
     crate::paths::ensure_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Windows: записи лежали в `%APPDATA%` (Roaming) и уезжали с профилем; один
+/// раз при запуске, в отдельном потоке, переносим их в локальный каталог.
+/// Вызывающий терминал при этом не ждёт копирования с сетевой папки. Условие —
+/// «старый каталог есть»: незаконченный перенос продолжится при следующем запуске.
+#[cfg(windows)]
+pub fn migrate_roaming_recordings() {
+    let (Ok(old), Ok(new)) = (crate::paths::data_dir(), crate::paths::local_data_dir()) else {
+        return;
+    };
+    let (old, new) = (old.join("recordings"), new.join("recordings"));
+    if old == new || !old.is_dir() {
+        return;
+    }
+    if let Err(e) = move_dir_contents(&old, &new) {
+        tracing::warn!(target: "recording", "перенос записей в локальный каталог не удался: {e}");
+    }
+}
+
+/// Перенести файлы из `old` в `new` по одному: сначала `rename`, а если не
+/// вышло (другой том: в домене AppData часто на сетевой папке) — копия и
+/// удаление исходного. Существующий файл на месте назначения не затирается.
+/// Пустой старый каталог в конце удаляется.
+#[cfg(any(windows, test))]
+fn move_dir_contents(old: &Path, new: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(new)?;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let target = new.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        let from = entry.path();
+        if std::fs::rename(&from, &target).is_err() {
+            // Копия под временным именем и rename: оборванная копия не станет
+            // «готовой» записью, расширение `.part` список не показывает.
+            let part = new.join(format!("{}.part", entry.file_name().to_string_lossy()));
+            if let Err(e) = std::fs::copy(&from, &part).and_then(|_| std::fs::rename(&part, &target)) {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+            std::fs::remove_file(&from)?;
+        }
+    }
+    // Не пустой (остались чужие файлы или пропущенное) — оставляем как есть.
+    let _ = std::fs::remove_dir(old);
+    Ok(())
 }
 
 /// Убрать из имени хоста всё, что нельзя класть в имя файла.
@@ -41,6 +94,27 @@ fn sanitize(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Похоже ли имя файла на запись этого хоста: `<имя хоста>-<ГГГГММДД>-<ЧЧММСС>.cast`.
+/// Так, и только так, находятся записи, которые ещё не были связаны с историей.
+/// Хосты с одинаковым названием различить нельзя — файлы у них общие.
+pub fn is_file_of_host(host_name: &str, file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".cast") else {
+        return false;
+    };
+    let Some(rest) = stem.strip_prefix(&sanitize(host_name)) else {
+        return false;
+    };
+    let Some(stamp) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let mut parts = stamp.splitn(2, '-');
+    let (date, time) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    date.len() == 8
+        && time.len() == 6
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && time.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Имя файла записи: `<хост>-<дата>.cast`.
@@ -98,6 +172,44 @@ fn mark_active(path: &Path, on: bool) {
     }
 }
 
+/// Какая сессия какой файл пишет: окну при запуске надо знать, что идёт.
+fn by_session() -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, PathBuf>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, PathBuf>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// Запомнить (`Some`) или забыть (`None`) файл записи сессии.
+pub fn set_session_file(session: uuid::Uuid, path: Option<&Path>) {
+    if let Ok(mut map) = by_session().lock() {
+        match path {
+            Some(p) => {
+                map.insert(session, p.to_path_buf());
+            }
+            None => {
+                map.remove(&session);
+            }
+        }
+    }
+}
+
+/// Идущие записи: сессия, путь, имя файла. Только то, что и вправду пишется.
+pub fn running_sessions() -> Vec<(uuid::Uuid, String, String)> {
+    let Ok(map) = by_session().lock() else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(_, path)| is_active(path))
+        .map(|(id, path)| {
+            (
+                *id,
+                path.to_string_lossy().to_string(),
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 fn is_active(path: &Path) -> bool {
     let path = active_key(path);
     let path = path.as_path();
@@ -126,7 +238,21 @@ pub struct Recorder {
     /// рвётся между ними. Если каждый чанк переводить в строку по отдельности,
     /// на границах появится мусор — поэтому недобранные байты переносим дальше.
     pending: Vec<u8>,
+    /// В буфере есть события, которых ещё нет на диске.
+    dirty: bool,
+    /// Сколько байт файла записано (заголовок и события).
+    written: u64,
+    /// Достигнут предел размера файла: дальше события не пишутся.
+    full: bool,
 }
+
+/// Предел размера одного файла записи: болтливая вкладка (сборка, `tail -f`,
+/// случайный `yes`) не должна заполнить диск, на котором лежит и база приложения.
+pub const FILE_MAX: u64 = 256 * 1024 * 1024;
+
+/// Как часто сессия сбрасывает буфер записи на диск. Оборвавшееся приложение
+/// теряет не больше этого.
+pub const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Создать файл записи закрытым с первого байта: `0600`, и только новый.
 ///
@@ -189,6 +315,9 @@ impl Recorder {
             started: Instant::now(),
             path,
             pending: Vec::new(),
+            dirty: false,
+            written: line.len() as u64 + 1,
+            full: false,
         })
     }
 
@@ -236,8 +365,29 @@ impl Recorder {
         // Событие asciinema: [время, "o", данные]. serde_json сам экранирует
         // управляющие последовательности — их в терминальном выводе много.
         let event = serde_json::to_string(&(elapsed, "o", text))?;
+        if self.written + event.len() as u64 + 1 > FILE_MAX {
+            self.full = true;
+            return Ok(());
+        }
         self.writer.write_all(event.as_bytes()).await?;
         self.writer.write_all(b"\n").await?;
+        self.written += event.len() as u64 + 1;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Предел размера файла достигнут: запись надо закрыть.
+    pub fn limit_reached(&self) -> bool {
+        self.full
+    }
+
+    /// Сбросить накопленное на диск, если есть что. Вызывается по таймеру
+    /// сессии: событие не должно ждать, пока набежит 8 КБ или запись закроют.
+    pub async fn flush_if_dirty(&mut self) -> Result<()> {
+        if self.dirty {
+            self.writer.flush().await?;
+            self.dirty = false;
+        }
         Ok(())
     }
 
@@ -333,7 +483,21 @@ pub async fn list() -> Result<Vec<RecordingFile>> {
 }
 
 pub async fn list_in(dir: &Path) -> Result<Vec<RecordingFile>> {
-    let mut read = tokio::fs::read_dir(dir).await?;
+    list_in_matching(dir, |_| true).await
+}
+
+/// Записи, чьё имя файла прошло `keep`. Заголовок и хвост читаются только у
+/// них: история одного сервера не должна листать весь каталог. Нет каталога —
+/// записей ещё не было.
+pub async fn list_in_matching(
+    dir: &Path,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<RecordingFile>> {
+    let mut read = match tokio::fs::read_dir(dir).await {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let mut out = Vec::new();
 
     while let Some(item) = read.next_entry().await? {
@@ -341,11 +505,19 @@ pub async fn list_in(dir: &Path) -> Result<Vec<RecordingFile>> {
         if path.extension().and_then(|e| e.to_str()) != Some("cast") {
             continue;
         }
+        if !keep(&item.file_name().to_string_lossy()) {
+            continue;
+        }
         let meta = match item.metadata().await {
             Ok(m) => m,
             // Файл могли удалить между чтением каталога и stat — пропускаем.
             Err(_) => continue,
         };
+        // Ссылки и каталогам с суффиксом `.cast` в списке не место (`DirEntry::metadata`
+        // ссылку не разворачивает).
+        if !meta.is_file() {
+            continue;
+        }
         let (title, started_at, last_event) = peek(&path).await;
         let running = is_active(&path);
         let duration_seconds = if running {
@@ -410,8 +582,45 @@ pub const CHUNK_MIN: u64 = 4 * 1024;
 pub const LINE_MAX: u64 = 8 * 1024 * 1024;
 const LINE_STEP: u64 = 64 * 1024;
 
-pub async fn read_chunk(path: &str, offset: u64, max_bytes: u64) -> Result<RecordingChunk> {
-    read_chunk_in(&recordings_dir()?, path, offset, max_bytes).await
+/// Прочитать запись по имени файла из каталога записей. Имя — только имя:
+/// без каталогов, `..`, нулевого байта; расширение `.cast`; ссылка вместо
+/// файла не годится. Проигрыватель получает его из списка записей.
+pub async fn read_named(name: &str, offset: u64, max_bytes: u64) -> Result<RecordingChunk> {
+    read_named_in(&recordings_dir()?, name, offset, max_bytes).await
+}
+
+/// Путь к обычному файлу `.cast` в каталоге записей по имени: без каталогов,
+/// `..`, нулевого байта, ссылок.
+async fn plain_cast_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    let plain = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        // На Windows `C:x.cast` — путь на другом диске, а не имя.
+        && !(cfg!(windows) && name.contains(':'))
+        && name.ends_with(".cast");
+    if !plain {
+        anyhow::bail!("недопустимое имя записи");
+    }
+    let target = dir.join(name);
+    // Не ссылка и не каталог: `symlink_metadata` ссылку не разворачивает.
+    let meta = tokio::fs::symlink_metadata(&target)
+        .await
+        .with_context(|| format!("запись не найдена: {name}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("запись не обычный файл: {name}");
+    }
+    Ok(target)
+}
+
+pub async fn read_named_in(
+    dir: &Path,
+    name: &str,
+    offset: u64,
+    max_bytes: u64,
+) -> Result<RecordingChunk> {
+    let target = plain_cast_path(dir, name).await?;
+    read_chunk_in(dir, &target.to_string_lossy(), offset, max_bytes).await
 }
 
 pub async fn read_chunk_in(
@@ -467,10 +676,46 @@ pub async fn read_chunk_in(
     })
 }
 
-/// Удалить запись. Путь проверяем: команда приходит из WebView, и уводить
-/// удаление за пределы каталога записей нельзя.
-pub async fn remove(path: &str) -> Result<()> {
-    remove_in(&recordings_dir()?, path).await
+/// Сколько байт занимает вся папка записей: каждый обычный файл внутри, включая
+/// недописанные `.part` от переноса. Ссылки не считаются и не открываются.
+/// Нет папки — записей ещё не было, это 0.
+pub async fn total_size() -> Result<u64> {
+    total_size_in(&recordings_dir()?).await
+}
+
+pub async fn total_size_in(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(d) = pending.pop() {
+        let mut read = match tokio::fs::read_dir(&d).await {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && d == dir => return Ok(0),
+            // Подкаталог убрали между чтением родителя и обходом.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(item) = read.next_entry().await? {
+            let meta = match tokio::fs::symlink_metadata(item.path()).await {
+                Ok(m) => m,
+                // Файл убрали между чтением каталога и stat.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                pending.push(item.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Удалить запись по имени файла из списка (без каталогов, `..` и ссылок).
+pub async fn remove_named(name: &str) -> Result<()> {
+    let dir = recordings_dir()?;
+    let path = plain_cast_path(&dir, name).await?;
+    remove_in(&dir, &path.to_string_lossy()).await
 }
 
 pub async fn remove_in(dir: &Path, path: &str) -> Result<()> {
@@ -484,6 +729,33 @@ pub async fn remove_in(dir: &Path, path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_belongs_to_a_host_only_by_its_exact_name_pattern() {
+        use super::is_file_of_host as of;
+        assert!(of("prod", "prod-20261231-100000.cast"));
+        assert!(of("my server", "my_server-20261231-100000.cast"));
+        assert!(!of("prod", "prod2-20261231-100000.cast"));
+        assert!(!of("prod", "prod-2026123-100000.cast"));
+        assert!(!of("prod", "prod-20261231-10000x.cast"));
+        assert!(!of("prod", "prod-20261231-100000.cast.part"));
+        assert!(!of("prod", "other-prod-20261231-100000.cast"));
+    }
+
+    #[tokio::test]
+    async fn total_size_counts_every_regular_file_but_not_links() {
+        let dir = std::env::temp_dir().join(format!("darwaza-size-{}", uuid::Uuid::new_v4()));
+        // Папки ещё нет — записей не было.
+        assert_eq!(super::total_size_in(&dir).await.unwrap(), 0);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.cast"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("b.cast.part"), [0u8; 5]).unwrap();
+        std::fs::write(dir.join("sub").join("c"), [0u8; 3]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("a.cast"), dir.join("link.cast")).unwrap();
+        assert_eq!(super::total_size_in(&dir).await.unwrap(), 18);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -776,4 +1048,114 @@ mod tests {
         std::fs::remove_file(&outside).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// События доезжают до диска по сбросу, а не только при закрытии записи:
+    /// оборвавшееся приложение теряет секунду, а не всё.
+    #[tokio::test]
+    async fn a_flush_puts_events_on_disk_before_the_recording_is_closed() {
+        let dir = scratch_dir();
+        let path = dir.join("live.cast");
+        let mut rec = Recorder::start(path.clone(), 80, 24, None).await.expect("старт");
+        rec.write_output(b"hello\r\n").await.expect("вывод");
+        // До сброса в файле только заголовок.
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        rec.flush_if_dirty().await.expect("сброс");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        // Повторный сброс без новых событий ничего не меняет.
+        rec.flush_if_dirty().await.expect("сброс");
+        rec.finish().await.expect("конец");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Проигрыватель читает только по имени из каталога: ни путей, ни `..`,
+    /// ни чужих расширений, ни ссылок.
+    #[tokio::test]
+    async fn reading_by_name_refuses_anything_but_a_plain_cast_file() {
+        let dir = scratch_dir();
+        let mut rec = Recorder::start(dir.join("ok.cast"), 80, 24, None).await.expect("старт");
+        rec.write_output(b"x").await.expect("вывод");
+        rec.finish().await.expect("конец");
+
+        let chunk = read_named_in(&dir, "ok.cast", 0, CHUNK_MIN).await.expect("чтение");
+        assert_eq!(chunk.lines.len(), 2);
+
+        for bad in ["", ".", "..", "../ok.cast", "a/ok.cast", "a\\ok.cast", "ok.txt", "ok.cast\0"] {
+            assert!(read_named_in(&dir, bad, 0, CHUNK_MIN).await.is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("outside-{}.txt", uuid::Uuid::new_v4()));
+            std::fs::write(&outside, "секрет").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("link.cast")).unwrap();
+            assert!(read_named_in(&dir, "link.cast", 0, CHUNK_MIN).await.is_err());
+            std::fs::remove_file(&outside).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Файл записи не растёт за предел: дальше события не пишутся, запись надо закрыть.
+    #[tokio::test]
+    async fn a_recording_stops_growing_at_the_size_limit() {
+        let dir = scratch_dir();
+        let mut rec = Recorder::start(dir.join("big.cast"), 80, 24, None).await.expect("старт");
+        assert!(!rec.limit_reached());
+        rec.written = FILE_MAX - 10;
+        rec.write_output(b"a line that does not fit").await.expect("вывод");
+        assert!(rec.limit_reached());
+        rec.finish().await.expect("конец");
+        // В файле только заголовок: событие не влезло.
+        assert_eq!(std::fs::read_to_string(dir.join("big.cast")).unwrap().lines().count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ссылка с суффиксом `.cast` в список не попадает.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_is_not_listed_as_a_recording() {
+        let dir = scratch_dir();
+        let outside = std::env::temp_dir().join(format!("outside-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&outside, "секрет").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link.cast")).unwrap();
+        assert!(list_in(&dir).await.unwrap().is_empty());
+        std::fs::remove_file(&outside).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Каталог записей лежит внутри папок данных Darwaza: отправка записи на
+    /// сервер агентом остаётся «чувствительным чтением», и под доверием без
+    /// окна такой план не проходит.
+    #[test]
+    fn the_recordings_directory_stays_a_sensitive_local_path() {
+        let dir = crate::paths::local_data_dir().expect("каталог данных").join("recordings");
+        let own = crate::agent::tools::data_dirs();
+        assert!(
+            crate::agent::transfer::sensitive_local_read(&dir.join("a.cast"), None, &own).is_some(),
+            "{}",
+            dir.display()
+        );
+    }
+
+    /// Перенос по файлам: существующее не затирается, пустой старый каталог исчезает.
+    #[test]
+    fn moving_the_old_directory_goes_file_by_file_and_removes_it_when_empty() {
+        let root = scratch_dir();
+        let (old, new) = (root.join("old"), root.join("parent").join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("a.cast"), "a").unwrap();
+        std::fs::write(old.join("b.cast"), "b").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("b.cast"), "уже тут").unwrap();
+
+        move_dir_contents(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("a.cast")).unwrap(), "a");
+        // Занятое имя не затёрто; исходный файл остался, поэтому каталог цел.
+        assert_eq!(std::fs::read_to_string(new.join("b.cast")).unwrap(), "уже тут");
+        assert!(old.join("b.cast").exists());
+
+        std::fs::remove_file(old.join("b.cast")).unwrap();
+        move_dir_contents(&old, &new).unwrap();
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
+

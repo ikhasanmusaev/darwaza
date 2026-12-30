@@ -87,3 +87,9 @@ export interface SecretsPlace {
 export const secretsApi = {
   place: () => invoke<SecretsPlace>("secrets_place"),
 };
+
+/** Событие ядра при запирании и открытии хранилища: `{ locked }`. */
+export const MASTER_STATE_EVENT = "master://state";
+export interface MasterStateEvent {
+  locked: boolean;
+}

@@ -10,7 +10,7 @@ import {
   Terminal,
   Play,
   Network,
-  Film,
+  Compass,
   Laptop,
   Server,
   ArrowLeftRight,
@@ -18,6 +18,9 @@ import {
   Sun,
   ChevronRight,
   ShieldCheck,
+  TriangleAlert,
+  Fingerprint,
+  ScrollText,
 } from "lucide-vue-next";
 import { getVersion } from "@tauri-apps/api/app";
 import { useSessionsStore } from "../stores/sessions";
@@ -32,6 +35,8 @@ import { applyAppTheme } from "../lib/theme";
 import type { Snippet } from "../api/snippets";
 import { errorText } from "../lib/errors";
 import GateMark from "./GateMark.vue";
+import NewDot from "./NewDot.vue";
+import { anyUnseen } from "../lib/discover";
 
 const { t } = useI18n();
 const router = useRouter();
@@ -44,6 +49,13 @@ const syncLabel = computed(() =>
 );
 const showTerminalTree = computed(() => sessionsStore.activeSessionId !== null);
 const appVersion = ref("");
+/**
+ * Отказы синхронизации, которые снимает только человек: подмена, откат, чужой
+ * отпечаток ключа. Проход при них не встаёт, так что без пометки здесь о них
+ * узнал бы только тот, кто сам зашёл в настройки.
+ */
+const syncAlerts = computed(() => syncStore.status?.refusedAlerts ?? 0);
+
 let unlistenSync: UnlistenFn | null = null;
 
 function navigate(path: string) {
@@ -144,7 +156,7 @@ function onThemeArrow(step: number) {
 <template>
   <aside class="w-[232px] shrink-0 bg-surface-sidebar border-r border-edge flex flex-col">
     <div class="h-14 px-4 border-b border-edge-subtle flex items-center gap-2.5">
-      <GateMark :size="22" class="text-accent" />
+      <GateMark :size="21" />
       <h1 class="text-logo text-on-surface">{{ t("app.title") }}</h1>
       <span v-if="appVersion" class="ml-auto text-[11px] text-on-surface-muted" data-testid="app-version">v{{ appVersion }}</span>
     </div>
@@ -252,16 +264,49 @@ function onThemeArrow(step: number) {
 
         <button
           type="button"
+          data-testid="nav-known-hosts"
           class="w-full flex items-center gap-2.5 px-3 h-8 rounded-r8 text-left text-body text-on-surface-muted hover:bg-surface-alt hover:text-on-surface"
           :class="
-            $route.path.startsWith('/recordings') && sessionsStore.activeSessionId === null
+            $route.path.startsWith('/known-hosts') && sessionsStore.activeSessionId === null
               ? 'bg-surface-alt font-semibold text-on-surface'
               : ''
           "
-          @click="navigate('/recordings')"
+          @click="navigate('/known-hosts')"
         >
-          <Film :size="16" />
-          <span>{{ t("nav.recordings") }}</span>
+          <Fingerprint :size="16" />
+          <span>{{ t("knownHosts.title") }}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="nav-logs"
+          class="w-full flex items-center gap-2.5 px-3 h-8 rounded-r8 text-left text-body text-on-surface-muted hover:bg-surface-alt hover:text-on-surface"
+          :class="
+            $route.path.startsWith('/logs') && sessionsStore.activeSessionId === null
+              ? 'bg-surface-alt font-semibold text-on-surface'
+              : ''
+          "
+          @click="navigate('/logs')"
+        >
+          <ScrollText :size="16" />
+          <span>{{ t("logs.title") }}</span>
+        </button>
+
+        <!-- Что умеет приложение и где это лежит; точка горит, пока есть неоткрытые новинки. -->
+        <button
+          type="button"
+          data-testid="nav-features"
+          class="w-full flex items-center gap-2.5 px-3 h-8 rounded-r8 text-left text-body text-on-surface-muted hover:bg-surface-alt hover:text-on-surface"
+          :class="
+            $route.path.startsWith('/features') && sessionsStore.activeSessionId === null
+              ? 'bg-surface-alt font-semibold text-on-surface'
+              : ''
+          "
+          @click="navigate('/features')"
+        >
+          <Compass :size="16" />
+          <span class="flex-1">{{ t("discover.featuresTitle") }}</span>
+          <NewDot v-if="anyUnseen()" />
         </button>
 
         <button
@@ -383,6 +428,16 @@ function onThemeArrow(step: number) {
         <Laptop :size="15" class="shrink-0" />
         <span class="min-w-0 flex-1 text-[11px] leading-4">
           {{ t("nav.localMode") }}<span v-if="syncLabel"> · {{ syncLabel }}</span>
+        </span>
+        <span
+          v-if="syncAlerts > 0"
+          role="img"
+          data-testid="sidebar-sync-alerts"
+          :aria-label="t('nav.syncAlerts', { count: syncAlerts })"
+          :title="t('nav.syncAlerts', { count: syncAlerts })"
+          class="shrink-0 inline-flex items-center gap-1 rounded-full border border-warning/40 bg-warning-soft px-1.5 py-px text-[10px] font-semibold leading-4 text-warning-text"
+        >
+          <TriangleAlert :size="11" aria-hidden="true" />{{ syncAlerts }}
         </span>
         <ChevronRight :size="13" class="shrink-0 opacity-50 group-hover/status:opacity-100" />
       </button>

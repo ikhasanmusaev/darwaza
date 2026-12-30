@@ -364,6 +364,7 @@ test.describe("доверие агенту на время", () => {
     await expect(page.getByTestId("sidebar-trust")).toContainText("noma'lum");
 
     state.failList = null;
+    await expect(page.getByTestId("agent-trust-retry")).not.toHaveClass(/danger/);
     await page.getByTestId("agent-trust-retry").click();
     await expect(page.getByTestId("agent-trust-bar-error")).toHaveCount(0);
     await expect(page.getByTestId("agent-trust-active")).toHaveCount(1);

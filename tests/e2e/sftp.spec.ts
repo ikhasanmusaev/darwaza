@@ -99,6 +99,48 @@ async function openPanel(page: any) {
 }
 
 test.describe("S13 — SFTP file browser", () => {
+  test("закладки папок есть и в панели файлов у терминала: у сервера свои, у компьютера свои (#135)", async ({ page }) => {
+    const calls: string[] = [];
+    let nextId = 1;
+    await mockTauriInvoke(page, {
+      ...makeHandlers(calls),
+      file_bookmarks_list: () => [],
+      file_bookmarks_add: (args: any) => {
+        calls.push(`bookmark:${args.hostId}:${args.path}`);
+        return { id: nextId++, hostId: args.hostId, path: args.path, label: null, createdAt: "2026-12-22T00:00:00Z" };
+      },
+    });
+    await page.goto("/hosts");
+    await openPanel(page);
+
+    await page.getByTestId("remote-dropzone-bookmark-toggle").click();
+    await expect(page.getByTestId("remote-dropzone-bookmark-toggle")).toHaveAttribute("aria-pressed", "true");
+    await page.getByTestId("local-dropzone-bookmark-toggle").click();
+    await expect(page.getByTestId("local-dropzone-bookmark-toggle")).toHaveAttribute("aria-pressed", "true");
+    expect(calls.filter((c) => c.startsWith("bookmark:"))).toEqual([
+      `bookmark:${HOST.id}:/root`,
+      "bookmark:null:/home/tester",
+    ]);
+  });
+
+  test("фильтр по имени работает и в панели файлов у терминала (#266)", async ({ page }) => {
+    await mockTauriInvoke(page, makeHandlers([]));
+    await page.goto("/hosts");
+    await openPanel(page);
+
+    const remote = page.getByTestId("remote-entry");
+    const before = await remote.count();
+    await page.getByTestId("remote-dropzone-filter").fill("CONF");
+    await expect(remote).toHaveCount(1);
+    await expect(remote.locator("[data-file-match]")).toHaveText("conf");
+    await expect(page.getByTestId("remote-dropzone-filter-count")).toContainText(`1 / ${before}`);
+    // Соседняя, локальная панель не тронута.
+    await expect(page.getByText("notes.txt")).toBeVisible();
+
+    await page.getByTestId("remote-dropzone-filter").press("Escape");
+    await expect(remote).toHaveCount(before);
+  });
+
   test("opens two-pane browser and transfers both directions", async ({ page }) => {
     const calls: string[] = [];
     await mockTauriInvoke(page, makeHandlers(calls));
@@ -212,7 +254,9 @@ test.describe("S13 — SFTP file browser", () => {
     await expect(remote.filter({ hasText: ".env" })).toHaveCount(0);
     expect(settings["files.show_hidden"]).toBe("false");
 
-    await page.getByTestId("sftp-filter").fill("CONF");
+    // Поле фильтра в колонке одно — общее для всех панелей файлов.
+    await expect(page.getByTestId("sftp-filter")).toHaveCount(0);
+    await page.getByTestId("remote-dropzone-filter").fill("CONF");
     await expect(remote).toHaveCount(1);
     await expect(remote.first()).toContainText("app.conf");
 
@@ -239,6 +283,19 @@ test.describe("S13 — SFTP file browser", () => {
       "tree:remote:/root/app.conf:file->local:/home/tester",
       "tree:remote:/root/logs:dir->local:/home/tester",
     ]);
+  });
+
+  test("сервер прислал записи с недопустимыми именами: под списком сказано, сколько скрыто", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, {
+      ...makeHandlers(calls),
+      sftp_list_counted: () => ({ entries: REMOTE_ENTRIES, hidden: 3 }),
+    });
+    await page.goto("/hosts");
+    await openPanel(page);
+    const hidden = page.getByTestId("remote-hidden");
+    await expect(hidden).toHaveAttribute("data-count", "3");
+    await expect(hidden).toContainText("Yashirilgan yozuvlar: 3");
   });
 
   test("имя уже занято — спрашивает: заменить, оставить оба или пропустить", async ({ page }) => {
@@ -281,6 +338,44 @@ test.describe("S13 — SFTP file browser", () => {
     );
   });
 
+  test("несколько совпадений: двойной щелчок по «Заменить» отвечает только на первый вопрос", async ({ page }) => {
+    const calls: string[] = [];
+    await mockTauriInvoke(page, {
+      ...makeHandlers(calls),
+      sftp_list: () => [
+        ...REMOTE_ENTRIES,
+        { name: "notes.txt", path: "/root/notes.txt", kind: "file", size: 1, modified: null, permissions: null },
+        { name: "Downloads", path: "/root/Downloads", kind: "dir", size: 0, modified: null, permissions: null },
+      ],
+    });
+    await page.goto("/hosts");
+    await openPanel(page);
+
+    const local = page.getByTestId("local-entry");
+    await local.filter({ hasText: "Downloads" }).click();
+    await local.filter({ hasText: "notes.txt" }).click({ modifiers: ["Shift"] });
+    await page.getByTitle("Serverga yuklash").click();
+
+    const dialog = page.getByTestId("conflict-dialog");
+    const replace = page.getByTestId("conflict-replace");
+    // Первый вопрос — про папку. Сразу после появления заменять нельзя, а
+    // безопасные ответы доступны.
+    await expect(dialog).toContainText("Downloads");
+    await expect(page.getByTestId("conflict-skip")).toBeEnabled();
+    await expect(page.getByTestId("conflict-rename")).toBeEnabled();
+    await expect(replace).toBeEnabled();
+    await replace.dblclick({ delay: 80 });
+
+    // Между вопросами окно на миг закрыто: второй щелчок пришёлся в пустое
+    // место и ничего не заменил — вопрос про файл остался.
+    await expect(dialog).toContainText("notes.txt");
+    await page.getByTestId("conflict-skip").click();
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(() => calls.filter((c) => c.startsWith("tree:"))).toEqual([
+      "tree:local:/home/tester/Downloads:dir->remote:/root replace",
+    ]);
+  });
+
   test("несколько совпадений: «для всех» задаёт ответ один раз", async ({ page }) => {
     const calls: string[] = [];
     await mockTauriInvoke(page, {
@@ -308,5 +403,82 @@ test.describe("S13 — SFTP file browser", () => {
       "tree:local:/home/tester/notes.txt:file->remote:/root replace",
     ]);
     await expect(page.getByTestId("conflict-dialog")).toHaveCount(0);
+  });
+});
+
+test.describe("панель файлов следует за папкой терминала (#133)", () => {
+  const cwd = (page: any, path: string) =>
+    emitTauriEvent(page, "session:cwd", { sessionId: "sftp-session-1", path });
+
+  test("выключено по умолчанию; включённая панель идёт за папкой терминала", async ({ page }) => {
+    await mockTauriInvoke(page, makeHandlers([]));
+    await page.goto("/hosts");
+    await openPanel(page);
+
+    const toggle = page.getByTestId("sftp-follow");
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    // Пока выключено, сообщение терминала панель не двигает.
+    await cwd(page, "/root/www");
+    await expect(page.getByText("app.conf")).toBeVisible();
+
+    // Папка терминала уже известна — после включения панель идёт сразу.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("index.html")).toBeVisible();
+    await expect(page.getByTestId("remote-path")).toHaveAttribute("data-path", "/root/www");
+
+    // Выключили — панель снова стоит на месте.
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await cwd(page, "/root");
+    await expect(page.getByTestId("remote-path")).toHaveAttribute("data-path", "/root/www");
+    await expect(page.getByTestId("sftp-follow-hint")).toHaveCount(0);
+  });
+
+  test("оболочка молчит: через 10 секунд подсказка со строкой для rc-файла и «Скопировать»", async ({ page }) => {
+    test.setTimeout(60_000);
+    const calls: string[] = [];
+    await mockTauriInvoke(page, makeHandlers(calls));
+    await page.goto("/hosts");
+    await openPanel(page);
+    await page.getByTestId("sftp-follow").click();
+
+    const hint = page.getByTestId("sftp-follow-hint");
+    // Сразу подсказки нет: оболочке дают время ответить.
+    await expect(hint).toHaveCount(0);
+    await expect(hint).toBeVisible({ timeout: 20_000 });
+    await expect(hint).toContainText("Terminal qaysi papkada ekanini bildirmayapti");
+    await expect(hint).toContainText("~/.bashrc");
+    await expect(hint).toContainText("Darwaza o‘zi qobiqqa hech narsa yozmaydi");
+    const line = page.getByTestId("sftp-follow-line");
+    await expect(line).toContainText("PROMPT_COMMAND");
+
+    await page.getByTestId("sftp-follow-shell-zsh").click();
+    await expect(hint).toContainText("~/.zshrc");
+    await expect(line).toContainText("precmd()");
+    await page.getByTestId("sftp-follow-shell-fish").click();
+    await expect(hint).toContainText("~/.config/fish/config.fish");
+
+    const text = (await line.textContent()) ?? "";
+    await page.getByTestId("sftp-follow-copy").click();
+    await expect(page.getByTestId("sftp-follow-copy")).toHaveText("Nusxalandi");
+    expect(calls).toContain(`clipboard:${text}`);
+
+    // Оболочка заговорила — подсказка уходит, панель идёт за терминалом.
+    await cwd(page, "/root/www");
+    await expect(hint).toHaveCount(0);
+    await expect(page.getByText("index.html")).toBeVisible();
+  });
+
+  test("подсказку можно скрыть", async ({ page }) => {
+    test.setTimeout(60_000);
+    await mockTauriInvoke(page, makeHandlers([]));
+    await page.goto("/hosts");
+    await openPanel(page);
+    await page.getByTestId("sftp-follow").click();
+    await expect(page.getByTestId("sftp-follow-hint")).toBeVisible({ timeout: 20_000 });
+    await page.getByTestId("sftp-follow-hint-hide").click();
+    await expect(page.getByTestId("sftp-follow-hint")).toHaveCount(0);
+    await expect(page.getByTestId("sftp-follow")).toHaveAttribute("aria-pressed", "true");
   });
 });

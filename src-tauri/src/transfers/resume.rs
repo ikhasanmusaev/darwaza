@@ -80,11 +80,18 @@ pub fn parts_dir() -> Result<PathBuf, String> {
 
 /// Пути недокачанного файла и его описания. Имя — хэш хоста и пути: один и
 /// тот же файл сервера всегда находит свой кусок, а чужой — нет.
-pub fn part_paths(dir: &Path, host: &str, remote_path: &str) -> (PathBuf, PathBuf) {
+///
+/// `slot` — которое это скачивание того же файла из идущих сейчас: первое — 0,
+/// у каждого следующего кусок свой, иначе они писали бы в один файл.
+pub fn part_paths(dir: &Path, host: &str, remote_path: &str, slot: u32) -> (PathBuf, PathBuf) {
     let mut hasher = Sha256::new();
     hasher.update(host.as_bytes());
     hasher.update([0]);
     hasher.update(remote_path.as_bytes());
+    if slot > 0 {
+        hasher.update([0]);
+        hasher.update(slot.to_be_bytes());
+    }
     let digest = hasher.finalize();
     let key: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     (
@@ -285,12 +292,15 @@ mod tests {
     #[test]
     fn a_part_is_found_only_by_its_host_and_path() {
         let dir = Path::new("/state/partial");
-        let (part, meta) = part_paths(dir, "7", "/srv/big.iso");
-        assert_eq!(part_paths(dir, "7", "/srv/big.iso"), (part.clone(), meta));
-        assert_ne!(part_paths(dir, "8", "/srv/big.iso").0, part);
-        assert_ne!(part_paths(dir, "7", "/srv/big.iso2").0, part);
+        let (part, meta) = part_paths(dir, "7", "/srv/big.iso", 0);
+        assert_eq!(part_paths(dir, "7", "/srv/big.iso", 0), (part.clone(), meta));
+        assert_ne!(part_paths(dir, "8", "/srv/big.iso", 0).0, part);
+        assert_ne!(part_paths(dir, "7", "/srv/big.iso2", 0).0, part);
+        // Второе скачивание того же файла пишет в свой кусок.
+        assert_ne!(part_paths(dir, "7", "/srv/big.iso", 1).0, part);
+        assert_ne!(part_paths(dir, "7", "/srv/big.iso", 1).1, part_paths(dir, "7", "/srv/big.iso", 0).1);
         // Склейка хоста и пути не путается: «7» + «1/x» ≠ «71» + «/x».
-        assert_ne!(part_paths(dir, "71", "/x").0, part_paths(dir, "7", "1/x").0);
+        assert_ne!(part_paths(dir, "71", "/x", 0).0, part_paths(dir, "7", "1/x", 0).0);
         assert_eq!(part.parent(), Some(dir));
     }
 

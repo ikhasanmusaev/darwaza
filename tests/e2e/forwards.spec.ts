@@ -46,6 +46,10 @@ function makeHandlers(state: { forwards: any[]; started: string[] }) {
       state.forwards.push(created);
       return created;
     },
+    port_forwards_update: (args: any) => {
+      state.forwards = state.forwards.map((f) => (f.id === args.id ? { ...f, ...args.data } : f));
+      return state.forwards.find((f) => f.id === args.id);
+    },
     port_forwards_remove: (args: any) => {
       state.forwards = state.forwards.filter((f) => f.id !== args.id);
     },
@@ -109,5 +113,43 @@ test.describe("S14 — Port forwarding", () => {
     await expect(page.getByTestId("forward-remote-host")).toBeVisible();
     await page.getByTestId("forward-kind-select").selectOption("dynamic");
     await expect(page.getByTestId("forward-remote-host")).toHaveCount(0);
+  });
+
+  test("обратный проброс: вместо флажка автозапуска сказано, что включать вручную", async ({ page }) => {
+    const state = { forwards: [] as any[], started: [] as string[] };
+    await mockTauriInvoke(page, makeHandlers(state));
+
+    await page.goto("/forwards");
+    await page.getByRole("button", { name: "Yangi qoida", exact: true }).click();
+    // Флажок поставлен у обычного проброса, потом выбран обратный: в правило он не уходит.
+    await page.getByTestId("forward-auto-start").check();
+    await page.getByTestId("forward-kind-select").selectOption("remote");
+    await expect(page.getByTestId("forward-auto-start")).toHaveCount(0);
+    await expect(page.getByTestId("forward-manual-start")).toContainText("qo‘lda ishga tushiring");
+    await page.getByTestId("forward-remote-host").fill("127.0.0.1");
+    await page.getByTestId("forward-remote-port").fill("9000");
+    await page.getByRole("button", { name: "Saqlash" }).click();
+    await expect.poll(() => state.forwards.length).toBe(1);
+    expect(state.forwards[0]).toMatchObject({ kind: "remote", autoStart: false });
+    await expect(page.getByTestId("forward-row-manual")).toHaveCount(0);
+  });
+
+  test("обратный проброс с сохранённым автозапуском: сказано в списке и в форме, запись не меняется", async ({ page }) => {
+    const rule = {
+      id: 1, hostId: 1, kind: "remote", label: "old", localHost: "127.0.0.1", localPort: 3000,
+      remoteHost: "127.0.0.1", remotePort: 9000, autoStart: true, createdAt: "x", updatedAt: "x",
+    };
+    const state = { forwards: [rule] as any[], started: [] as string[] };
+    await mockTauriInvoke(page, makeHandlers(state));
+
+    await page.goto("/forwards");
+    await expect(page.getByTestId("forward-row-manual")).toBeVisible();
+    await page.getByTestId("forwards-table").locator("tbody tr").getByTitle("Tahrirlash").click();
+    await expect(page.getByTestId("forward-manual-start")).toBeVisible();
+    await expect(page.getByTestId("forward-auto-start")).toHaveCount(0);
+    await page.getByTestId("forward-local-port").fill("3001");
+    await page.getByRole("button", { name: "Saqlash" }).click();
+    await expect.poll(() => state.forwards[0].localPort).toBe(3001);
+    expect(state.forwards[0].autoStart).toBe(true);
   });
 });

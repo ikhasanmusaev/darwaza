@@ -106,17 +106,15 @@ pub fn encryption_key(master: &[u8; 32]) -> Result<[u8; 32]> {
 /// раздельными полями. Здесь **nonce впереди** и всё склеено — так описано в
 /// спецификации, и так это разбирает сервер.
 pub fn seal_for_wire(key: &[u8; 32], plaintext: &[u8]) -> Result<String> {
-    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce_bytes).map_err(|e| anyhow::anyhow!("нет случайности: {e}"))?;
-    let ct = cipher
-        .encrypt(
-            &Nonce::try_from(&nonce_bytes[..]).map_err(|_| anyhow::anyhow!("длина nonce"))?,
-            plaintext,
-        )
-        .map_err(|_| anyhow::anyhow!("шифрование не удалось"))?;
+    seal_for_wire_with_aad(key, plaintext, &[])
+}
 
-    let mut blob = nonce_bytes.to_vec();
+/// То же с AAD — для записей синхронизации (ревью 2026-11-17, S2): блоб
+/// привязан к своей записи, и сервер не переложит его под чужую.
+pub fn seal_for_wire_with_aad(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<String> {
+    let (nonce, ct) = crate::crypto::encrypt_with_aad(key, plaintext, aad)
+        .map_err(|_| anyhow::anyhow!("шифрование не удалось"))?;
+    let mut blob = nonce;
     blob.extend_from_slice(&ct);
     Ok(B64.encode(blob))
 }

@@ -24,7 +24,7 @@ use std::path::Path;
 const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 
 /// Имя атрибута карантина на macOS.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 const QUARANTINE_ATTR: &str = "com.apple.quarantine";
 
 /// Путь к альтернативному потоку `Zone.Identifier` файла (синтаксис NTFS).

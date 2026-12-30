@@ -18,6 +18,7 @@ import {
   trustDialogOpen,
   trustDialogHost,
   trustTimeLeft,
+  grantOwnTrust,
   ownTrustError,
   TRUST_MAX_MINUTES,
   TRUST_LONG_MINUTES,
@@ -178,7 +179,7 @@ async function confirm() {
   const id = hostId.value;
   busy.value = true;
   try {
-    error.value = (await ownTrustError(trust, () => trust.grant(id, minutes.value))).error;
+    error.value = await grantOwnTrust(trust, id, minutes.value);
   } finally {
     busy.value = false;
   }

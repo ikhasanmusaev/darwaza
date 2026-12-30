@@ -26,6 +26,15 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     crate::errors::opaque("sftp", e)
 }
 
+/// Сессии уже нет или она закрылась, пока открывался SFTP.
+fn session_closed(e: impl std::fmt::Display) -> String {
+    crate::errors::invalid(
+        "sftp",
+        format!("сессия закрыта: {e}"),
+        crate::errors::codes::SFTP_SESSION_CLOSED,
+    )
+}
+
 /// Получить SFTP-подсистему сессии, открыв её при первом обращении.
 pub(crate) async fn sftp_for(
     state: &AppState,
@@ -39,11 +48,10 @@ pub(crate) async fn sftp_for(
     state
         .ssh
         .send_cmd(session_id, SessionCmd::OpenSftp { responder: tx })
-        .await?;
-
-    let channel = rx
         .await
-        .map_err(|_| format!("session {session_id} closed while opening sftp"))??;
+        .map_err(session_closed)?;
+
+    let channel = rx.await.map_err(session_closed)??;
 
     let sftp = SftpSession::new_with_config(channel.into_stream(), crate::sftp::session_config())
         .await
@@ -60,14 +68,22 @@ pub async fn sftp_home(state: State<'_, AppState>, session_id: Uuid) -> Result<S
     sftp.canonicalize(".").await.map_err(map_err)
 }
 
-/// Список файлов директории. Директории идут первыми, дальше — по имени.
-#[tauri::command]
-pub async fn sftp_list(
-    state: State<'_, AppState>,
+/// Список папки и сколько записей из него скрыто (недопустимые имена).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpListing {
+    pub entries: Vec<SftpEntry>,
+    /// Записей, которых нет в `entries`: сервер прислал имя, с которым действие
+    /// над записью пошло бы по чужому пути.
+    pub hidden: usize,
+}
+
+async fn list_visible(
+    state: &AppState,
     session_id: Uuid,
     path: String,
-) -> Result<Vec<SftpEntry>, String> {
-    let sftp = sftp_for(&state, session_id).await?;
+) -> Result<SftpListing, String> {
+    let sftp = sftp_for(state, session_id).await?;
     // Имена читаются раз за соединение и одновременно со списком.
     let (dir, names) = tokio::join!(
         sftp.read_dir(path.clone()),
@@ -75,6 +91,8 @@ pub async fn sftp_list(
     );
     let dir = dir.map_err(map_err)?;
 
+    let mut hidden = 0usize;
+    let mut first_hidden: Option<String> = None;
     let mut entries: Vec<SftpEntry> = dir
         .into_iter()
         .filter_map(|e| {
@@ -82,6 +100,18 @@ pub async fn sftp_list(
             // "." и ".." навигацией занимается UI (кнопка "вверх"),
             // в списке они только мешают.
             if name == "." || name == ".." {
+                return None;
+            }
+            // Имя с `/`, пустое или с нулевым байтом выглядело бы в окне
+            // обычной записью, а действие над ней (открыть, скачать, удалить)
+            // пошло бы по чужому пути. Такую запись не показываем, считаем
+            // (окно скажет сколько) и пишем в журнал.
+            if crate::transfers::tree::name_is_unsafe(&name) {
+                hidden += 1;
+                if first_hidden.is_none() {
+                    // Имя от сервера: в журнал не больше ста знаков.
+                    first_hidden = Some(name.chars().take(100).collect());
+                }
                 return None;
             }
             let meta = e.metadata();
@@ -98,8 +128,35 @@ pub async fn sftp_list(
         })
         .collect();
 
+    // Одна строка на список, а не на запись: сервер мог прислать их тысячи.
+    if let Some(first) = first_hidden {
+        tracing::warn!(
+            target: "sftp",
+            "сервер прислал недопустимые имена записей, скрыто: {hidden}, первое: {first:?}"
+        );
+    }
     sort_entries(&mut entries);
-    Ok(entries)
+    Ok(SftpListing { entries, hidden })
+}
+
+/// Список файлов директории. Директории идут первыми, дальше — по имени.
+#[tauri::command]
+pub async fn sftp_list(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+) -> Result<Vec<SftpEntry>, String> {
+    Ok(list_visible(&state, session_id, path).await?.entries)
+}
+
+/// То же, но с числом скрытых записей: панели файлов говорят о них человеку.
+#[tauri::command]
+pub async fn sftp_list_counted(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    path: String,
+) -> Result<SftpListing, String> {
+    list_visible(&state, session_id, path).await
 }
 
 /// Путь на уровень выше — чтобы UI не занимался разбором путей.

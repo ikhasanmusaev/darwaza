@@ -11,6 +11,7 @@ import {
 } from "radix-vue";
 import { useSessionsStore } from "../stores/sessions";
 import { useLayoutStore } from "../stores/layout";
+import { closeTabs } from "../lib/closeTabs";
 import { errorText } from "../lib/errors";
 import { shortcutLabel } from "../lib/platform";
 
@@ -18,8 +19,8 @@ import { shortcutLabel } from "../lib/platform";
  * Контекстное меню вкладки (правая кнопка, Shift+F10 или клавиша меню).
  *
  * `sessionId = null` — вкладка «Kutubxona»: она не закрывается, поэтому в ней
- * только «Закрыть другие». Закрытие идёт через `store.close`, так что всё, что
- * сейчас спрашивает подтверждение при закрытии, спрашивает и здесь.
+ * только «Закрыть другие». Закрытие идёт через `closeTabs`, как с крестика: если
+ * на вкладке идёт передача или запись, вопрос тот же.
  */
 const props = defineProps<{ sessionId: string | null }>();
 const emit = defineEmits<{ rename: [sessionId: string]; error: [message: string] }>();
@@ -35,6 +36,10 @@ const hasRight = computed(() => {
   return i >= 0 && i < store.sessions.length - 1;
 });
 const hasOthers = computed(() => store.sessions.some((s) => s.sessionId !== props.sessionId));
+const othersOf = (keep: string | null) =>
+  store.sessions.map((s) => s.sessionId).filter((id) => id !== keep);
+const rightOf = (id: string) =>
+  store.sessions.slice(store.sessions.findIndex((s) => s.sessionId === id) + 1).map((s) => s.sessionId);
 /** Делить можно, пока панелей меньше четырёх. */
 const splitBlocked = computed(() => layout.isSplit && !layout.canSplit);
 
@@ -111,7 +116,7 @@ async function split(dir: "row" | "column") {
           <ContextMenuItem
             data-testid="tab-menu-close"
             class="menu-item"
-            @select="run(() => store.close(sessionId!))"
+            @select="run(() => closeTabs([sessionId!], () => store.close(sessionId!)))"
           >
             {{ t("tabMenu.close") }}
             <span class="menu-hint">{{ shortcutLabel("W") }}</span>
@@ -120,7 +125,7 @@ async function split(dir: "row" | "column") {
             data-testid="tab-menu-close-others"
             class="menu-item"
             :disabled="!hasOthers"
-            @select="run(() => store.closeOthers(sessionId))"
+            @select="run(() => closeTabs(othersOf(sessionId), () => store.closeOthers(sessionId)))"
           >
             {{ t("tabMenu.closeOthers") }}
           </ContextMenuItem>
@@ -128,7 +133,7 @@ async function split(dir: "row" | "column") {
             data-testid="tab-menu-close-right"
             class="menu-item"
             :disabled="!hasRight"
-            @select="run(() => store.closeToRight(sessionId!))"
+            @select="run(() => closeTabs(rightOf(sessionId!), () => store.closeToRight(sessionId!)))"
           >
             {{ t("tabMenu.closeRight") }}
           </ContextMenuItem>
@@ -138,7 +143,7 @@ async function split(dir: "row" | "column") {
             data-testid="tab-menu-close-others"
             class="menu-item"
             :disabled="store.sessions.length === 0"
-            @select="run(() => store.closeOthers(null))"
+            @select="run(() => closeTabs(othersOf(null), () => store.closeOthers(null)))"
           >
             {{ t("tabMenu.closeOthers") }}
           </ContextMenuItem>

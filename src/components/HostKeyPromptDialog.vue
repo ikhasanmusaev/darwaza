@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   AlertDialogRoot,
@@ -9,9 +9,12 @@ import {
   AlertDialogTitle,
   AlertDialogDescription,
 } from "radix-vue";
-import { ShieldCheck, ShieldAlert, Fingerprint } from "lucide-vue-next";
+import { ShieldCheck, ShieldAlert, Fingerprint, History } from "lucide-vue-next";
 import { useKnownHostsStore } from "../stores/known_hosts";
 import { errorText } from "../lib/errors";
+import { useFreshLock, useQueueGap } from "../lib/freshLock";
+import { gateShown } from "../lib/gates";
+import { clip, pushNote } from "../lib/notifyCenter";
 
 const { t } = useI18n();
 const store = useKnownHostsStore();
@@ -21,27 +24,36 @@ const error = ref<string | null>(null);
 const rejectButton = ref<HTMLButtonElement | null>(null);
 
 /**
- * Кнопка доверия неактивна первые мгновения после появления КАЖДОГО запроса.
+ * Кнопка доверия не принимает нажатие первые мгновения после появления
+ * КАЖДОГО запроса; выглядит при этом обычной.
  *
  * Запросы из очереди приходят в то же окно, кнопка «Доверять» стоит на том же
  * месте: второй щелчок двойного нажатия иначе доверил бы ключ другого сервера.
- * Фокус на «Отключиться» защищает только клавиатуру. «Отключиться» активна сразу.
+ * Фокус на «Отключиться» защищает только клавиатуру; у неё свой замок.
+ *
+ * Запрос различается по своему номеру, а не по сессии: у звеньев цепочки через
+ * промежуточный сервер сессия общая, а ключи разные.
  */
-const ACCEPT_DELAY_MS = 700;
-const acceptLocked = ref(true);
-let acceptTimer: ReturnType<typeof setTimeout> | undefined;
+const gap = useQueueGap(() => store.activePrompt?.promptId);
+/** Вопрос на экране: не пауза и не под экраном разблокировки. */
+const open = computed(() => store.activePrompt !== null && !gap.value && !gateShown.value);
+const acceptLock = useFreshLock(() => (open.value ? store.activePrompt?.promptId : undefined), {
+  secondPress: true,
+});
+const acceptLocked = acceptLock.locked;
+/** Отказ: тот же срок, а с клавиатуры — и не посреди набора текста. */
+const rejectLock = useFreshLock(() => (open.value ? store.activePrompt?.promptId : undefined), {
+  secondPress: true,
+  typing: true,
+});
+const rejectLocked = rejectLock.locked;
 
 watch(
-  () => store.activePrompt?.sessionId,
-  async (sessionId) => {
+  () => store.activePrompt?.promptId,
+  async (promptId) => {
     error.value = null;
     busy.value = false;
-    clearTimeout(acceptTimer);
-    acceptLocked.value = true;
-    if (sessionId === undefined) return;
-    acceptTimer = setTimeout(() => {
-      acceptLocked.value = false;
-    }, ACCEPT_DELAY_MS);
+    if (promptId === undefined) return;
     // Следующий запрос из очереди приходит в уже открытое окно: фокус мог
     // остаться на «Доверять» от предыдущего, а Enter подтвердил бы чужой ключ.
     await nextTick();
@@ -49,7 +61,6 @@ watch(
   },
   { immediate: true },
 );
-onBeforeUnmount(() => clearTimeout(acceptTimer));
 
 /**
  * При открытии фокус всегда на «Отключиться» — и для нового ключа, и для
@@ -64,35 +75,59 @@ function focusReject(event: Event) {
  * Ответ на запрос может вернуться, когда в окне уже следующий: его состояние
  * (занятость, ошибку) чужим ответом не трогаем.
  */
-async function answer(action: typeof store.accept) {
-  const sessionId = store.activePrompt?.sessionId;
-  if (sessionId === undefined) return;
+async function answer(action: typeof store.accept, accepted: boolean) {
+  const asked = store.activePrompt;
+  const promptId = asked?.promptId;
+  if (!asked || promptId === undefined) return;
   busy.value = true;
   error.value = null;
   try {
-    await action(sessionId);
+    await action(promptId);
+    // В истории остаётся отметка, что спрашивали и что решили. Без отпечатка.
+    pushNote({
+      kind: "hostKeyDecision",
+      group: "server",
+      level: asked.kind === "changed" ? "warning" : "info",
+      critical: asked.kind === "changed",
+      toast: false,
+      mergeKey: String(promptId),
+      title: {
+        key: `notify.hostKey.${asked.kind === "changed" ? "changed" : "new"}${accepted ? "Accepted" : "Rejected"}`,
+        params: { host: clip(asked.hostname, 60) },
+      },
+    });
   } catch (e) {
-    if (store.activePrompt?.sessionId === sessionId) error.value = errorText(e);
+    // Стор мог уже снять этот запрос (ядро ответило, что его больше нет) —
+    // тогда в окне следующий, и чужую ошибку ему не показываем.
+    if (store.activePrompt?.promptId === promptId) error.value = errorText(e);
   } finally {
-    if (store.activePrompt?.sessionId === sessionId) busy.value = false;
+    if (store.activePrompt?.promptId === promptId) busy.value = false;
   }
 }
 
-function accept() {
-  if (acceptLocked.value || busy.value) return;
-  void answer((id) => store.accept(id));
+function accept(event: MouseEvent) {
+  if (busy.value || !acceptLock.allows(event)) return;
+  void answer((id) => store.accept(id), true);
 }
 
-function reject() {
-  if (busy.value) return;
-  void answer((id) => store.reject(id));
+function reject(event: MouseEvent) {
+  if (busy.value || !rejectLock.allows(event)) return;
+  void answer((id) => store.reject(id), false);
 }
 </script>
 
 <template>
-  <AlertDialogRoot :open="store.activePrompt !== null">
+  <!-- Пауза между вопросами: слой берёт на себя щелчок, пришедший вдогонку.
+       В body и выше других окон; pointer-events-auto — потому что открытое
+       рядом модальное окно выключает щелчки у всего body. -->
+  <Teleport to="body">
+    <div v-if="gap" data-testid="question-gap" class="fixed inset-0 z-[85] bg-scrim pointer-events-auto" />
+  </Teleport>
+  <!-- Монтируется при открытии: окно, открытое позже, встаёт в body последним и рисуется поверх остальных. -->
+  <AlertDialogRoot v-if="open" :open="true">
     <AlertDialogPortal>
-      <AlertDialogOverlay class="fixed inset-0 z-40 bg-scrim" />
+      <!-- Затемнение на том же z-index, что и окно: тогда порядок решает место в документе, и окно, открытое позже, затемняет то, что под ним. -->
+      <AlertDialogOverlay data-testid="host-key-overlay" class="fixed inset-0 z-50 bg-scrim" />
       <AlertDialogContent
         data-testid="host-key-dialog"
         :data-kind="store.activePrompt?.kind"
@@ -145,6 +180,18 @@ function reject() {
             {{ t("tofu.mitmWarning") }}
           </div>
 
+          <!-- Ключ, который здесь уже убирали: заметно, но не тревогой — человек
+               мог убрать его по ошибке, а мог и потому, что не доверял. Говорим
+               это и при новом сервере, и при сменившемся ключе. -->
+          <div
+            v-if="store.activePrompt.previouslyForgotten"
+            data-testid="host-key-forgotten"
+            class="flex items-start gap-2 bg-warning-soft border border-warning/40 text-on-surface text-xs rounded px-3 py-2 leading-relaxed"
+          >
+            <History :size="14" class="mt-0.5 shrink-0 text-warning-text" />
+            <span>{{ t("tofu.previouslyForgotten") }}</span>
+          </div>
+
           <!-- Details -->
           <div class="space-y-2 text-sm">
             <div class="flex items-baseline gap-2">
@@ -192,6 +239,8 @@ function reject() {
           <!-- Error -->
           <div
             v-if="error"
+            data-testid="host-key-error"
+            role="alert"
             class="bg-danger-soft border border-danger/40 text-danger-text text-xs rounded px-3 py-2"
           >
             {{ error }}
@@ -205,6 +254,7 @@ function reject() {
               data-testid="host-key-reject"
               class="px-4 py-2 text-sm rounded bg-surface-alt hover:bg-surface-card disabled:opacity-60"
               :disabled="busy"
+              :aria-disabled="rejectLocked"
               @click="reject"
             >
               {{ t("tofu.action.reject") }}
@@ -218,7 +268,8 @@ function reject() {
                   ? 'border border-danger/40 bg-transparent text-danger-text hover:bg-danger-soft'
                   : 'bg-accent text-on-accent hover:bg-accent-hover active:bg-accent-active'
               "
-              :disabled="busy || acceptLocked"
+              :disabled="busy"
+              :aria-disabled="acceptLocked"
               @click="accept"
             >
               {{

@@ -241,9 +241,15 @@ mod tests {
             Reachability::Reachable
         );
 
-        drop(listener);
+        // Закрытый порт держим занятым, но не слушаем: освобождённый мог бы тут же
+        // достаться соседнему тесту, и тот бы ответил.
+        let closed = tokio::net::TcpSocket::new_v4().expect("сокет");
+        closed
+            .bind(([127, 0, 0, 1], 0).into())
+            .expect("занятый порт");
+        let port = closed.local_addr().expect("адрес").port();
         assert_eq!(
-            reach("127.0.0.1".into(), open).await,
+            reach("127.0.0.1".into(), port).await,
             Reachability::Unreachable
         );
     }

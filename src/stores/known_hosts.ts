@@ -68,24 +68,53 @@ export const useKnownHostsStore = defineStore("knownHosts", () => {
 
   /** Обработчик события `session:host_key_prompt` — кладёт в очередь. */
   function enqueuePrompt(p: HostKeyPromptPayload) {
+    // Вопрос без номера нельзя ни принять, ни отклонить: карточка, на которую
+    // нечем ответить, хуже отсутствующей. В очередь такое не кладём.
+    if (!p.promptId) {
+      console.error("session:host_key_prompt без promptId — вопрос отброшен", p.sessionId);
+      return;
+    }
     prompts.value = [...prompts.value, p];
   }
 
-  /** Снять prompt из очереди (после accept/reject). */
-  function dequeuePrompt(sessionId: string) {
-    prompts.value = prompts.value.filter((p) => p.sessionId !== sessionId);
+  /** Снять prompt из очереди по номеру вопроса (после accept/reject). */
+  function dequeuePrompt(promptId: string) {
+    prompts.value = prompts.value.filter((p) => p.promptId !== promptId);
   }
 
-  async function accept(sessionId: string) {
-    await knownHostsApi.acceptHostKey(sessionId);
-    dequeuePrompt(sessionId);
+  /**
+   * Ядро отвечает «вопрос не ждёт этого ответа» (другой номер или уже снят):
+   * карточку убираем, ответить на неё нечем. Другие ошибки (например, ключ не
+   * записан) карточку оставляют: человек повторит или откажется.
+   */
+  function isGone(e: unknown): boolean {
+    const text = typeof e === "string" ? e : e instanceof Error ? e.message : "";
+    return text.includes("errors.hostKeyPromptNotWaiting");
+  }
+
+  async function answerPrompt(
+    promptId: string,
+    call: (sessionId: string, promptId: string) => Promise<void>,
+  ): Promise<void> {
+    const prompt = prompts.value.find((p) => p.promptId === promptId);
+    if (!prompt) return;
+    try {
+      await call(prompt.sessionId, promptId);
+    } catch (e) {
+      if (isGone(e)) dequeuePrompt(promptId);
+      throw e;
+    }
+    dequeuePrompt(promptId);
+  }
+
+  async function accept(promptId: string) {
+    await answerPrompt(promptId, knownHostsApi.acceptHostKey);
     // Обновим локальный кэш чтобы UI Settings → Known Hosts видел новую запись.
     if (initialized.value) await fetchAll();
   }
 
-  async function reject(sessionId: string) {
-    await knownHostsApi.rejectHostKey(sessionId);
-    dequeuePrompt(sessionId);
+  async function reject(promptId: string) {
+    await answerPrompt(promptId, knownHostsApi.rejectHostKey);
   }
 
   return {

@@ -1,16 +1,35 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { computed, ref, onMounted } from "vue";
 import { useI18n } from "vue-i18n";
-import { ArrowLeft, Server, Trash2, Download, Loader2, Eraser, Fingerprint } from "lucide-vue-next";
-import { useRouter } from "vue-router";
+import { Server, Trash2, Download, Loader2, Eraser, Fingerprint } from "lucide-vue-next";
 import ConfirmDialog from "../components/ConfirmDialog.vue";
 import { useKnownHostsStore } from "../stores/known_hosts";
+import { useSyncStore } from "../stores/sync";
 import KnownHostsImportModal from "../components/KnownHostsImportModal.vue";
 import type { KnownHost } from "../api/known_hosts";
 
 const { t } = useI18n();
-const router = useRouter();
 const store = useKnownHostsStore();
+
+/**
+ * При входе в синхронизацию удаление ключа действует только здесь: на других
+ * устройствах он останется, а сюда уже не вернётся. Говорим это до удаления —
+ * иначе ключ, принятый по ошибке, человек сочтёт убранным везде.
+ */
+const sync = useSyncStore();
+const signedIn = computed(() => sync.status?.signedIn === true);
+const deleteDescription = computed(() => {
+  const host = toDelete.value;
+  const base = host
+    ? `${host.hostname} (${host.keyType}) — ${t("dialog.deleteDescription")}`
+    : t("dialog.deleteDescription");
+  return signedIn.value ? `${base} ${t("knownHosts.deleteSyncNote")}` : base;
+});
+const clearDescription = computed(() =>
+  signedIn.value
+    ? `${t("knownHosts.clearDescription")} ${t("knownHosts.clearSyncNote")}`
+    : t("knownHosts.clearDescription"),
+);
 
 const toDelete = ref<KnownHost | null>(null);
 const importOpen = ref(false);
@@ -39,10 +58,6 @@ async function onConfirmClear() {
   }
 }
 
-function back() {
-  router.push("/settings");
-}
-
 function formatDate(iso: string): string {
   try {
     return new Date(iso).toLocaleString();
@@ -57,13 +72,6 @@ function formatDate(iso: string): string {
     <!-- Header -->
     <div class="flex items-center justify-between mb-5">
       <div class="flex items-center gap-3">
-        <button
-          class="inline-flex items-center justify-center w-8 h-8 rounded hover:bg-surface-alt text-on-surface-muted"
-          :title="t('form.cancel')"
-          @click="back"
-        >
-          <ArrowLeft :size="18" />
-        </button>
         <h2 class="text-lg font-semibold">{{ t("knownHosts.title") }}</h2>
       </div>
       <button
@@ -78,6 +86,7 @@ function formatDate(iso: string): string {
       <button
         v-if="store.knownHosts.length > 0"
         type="button"
+        data-testid="known-hosts-clear"
         class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded border border-danger/40 bg-transparent text-danger-text hover:bg-danger-soft"
         @click="clearOpen = true"
       >
@@ -147,6 +156,7 @@ function formatDate(iso: string): string {
         <button
           class="inline-flex items-center justify-center w-8 h-8 rounded hover:bg-surface-alt text-on-surface-muted hover:text-danger-text shrink-0"
           :title="t('hosts.delete')"
+          data-testid="known-host-delete"
           @click="deleteHost(kh)"
         >
           <Trash2 :size="16" />
@@ -157,11 +167,7 @@ function formatDate(iso: string): string {
     <ConfirmDialog
       :open="toDelete !== null"
       :title="t('knownHosts.deleteTitle')"
-      :description="
-        toDelete
-          ? `${toDelete.hostname} (${toDelete.keyType}) — ${t('dialog.deleteDescription')}`
-          : t('dialog.deleteDescription')
-      "
+      :description="deleteDescription"
       :confirm-label="t('form.delete')"
       :cancel-label="t('form.cancel')"
       variant="danger"
@@ -177,7 +183,7 @@ function formatDate(iso: string): string {
     <ConfirmDialog
       :open="clearOpen"
       :title="t('knownHosts.clearTitle')"
-      :description="t('knownHosts.clearDescription')"
+      :description="clearDescription"
       :confirm-label="t('knownHosts.clearAll')"
       :cancel-label="t('form.cancel')"
       variant="danger"
