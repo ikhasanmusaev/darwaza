@@ -17,8 +17,6 @@
 name: Windows
 
 on:
-  push:
-    branches: [windows-check]
   workflow_dispatch:
     inputs:
       tag:
